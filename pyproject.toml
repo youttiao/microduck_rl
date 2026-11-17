@@ -35,6 +35,13 @@ dependencies = [
     # floating `>=` lets the CUDA index (which carries newer builds than the
     # PyPI pin) drag torch 2.9.1 -> 2.13.0, an unvetted bump for mjlab/rsl_rl.
     "torch==2.9.1",
+    # Same reason as the torch pin above, for the same pairing: torchvision
+    # 0.24.1 is the build that goes with torch 2.9.1. It is a transitive dep
+    # of rsl-rl-lib, and uv applies [tool.uv.sources] to DIRECT deps only, so
+    # it has to be declared here to be routable to the CUDA index on win32.
+    # Without this, `uv sync` would put the CPU-only PyPI torchvision next to
+    # the CUDA torch.
+    "torchvision==0.24.1",
 ]
 
 [project.entry-points."mjlab.tasks"]
@@ -99,12 +106,37 @@ better-actuator-models = { git = "https://github.com/Rhoban/bam.git", branch = "
 # zero-copy warp<->torch interop stays on one runtime major version.
 # The marker keeps x86_64 (HF Jobs) on PyPI, where the wheel already bundles
 # CUDA via its nvidia-*-cu12 deps — that resolution is unchanged.
+# On win32 (x86_64) PyPI's torch wheel is ALSO CPU-ONLY, for a different
+# reason: the nvidia-*-cu12 dependency mechanism does not exist on Windows,
+# where a torch wheel is self-contained. `pip install torch` on Windows from
+# PyPI therefore yields `2.9.1+cpu` with torch.version.cuda is None, the
+# same dead end as aarch64 -> mjlab's select_gpus() indexes an empty list ->
+# IndexError before training starts (mjlab/utils/gpu.py:70).
+# Route torch to PyTorch's CUDA index there too.
+# cu128 (not cu130) is the closest published 12.x Windows build to the CUDA
+# toolkit warp 1.12.0 bundles (12.9): torch has no cu129 Windows wheel, and
+# cu130 would put torch on a different CUDA MAJOR than warp, which the
+# zero-copy warp<->torch interop needs to share. cu128 is also the canonical
+# Blackwell build (sm_120, the RTX 50-series).
 torch = [
   { index = "pytorch-cu129", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
+  { index = "pytorch-cu128", marker = "sys_platform == 'win32'" },
+]
+# torchvision follows torch onto the CUDA index on win32, so the pair stays
+# matched (torch 2.9.1 <-> torchvision 0.24.1) instead of mixing a CUDA torch
+# with the CPU-only torchvision PyPI ships for Windows.
+torchvision = [
+  { index = "pytorch-cu128", marker = "sys_platform == 'win32'" },
 ]
 
 [[tool.uv.index]]
 name = "pytorch-cu129"
 url = "https://download.pytorch.org/whl/cu129"
+# explicit: only packages that name this index resolve from it.
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
 # explicit: only packages that name this index resolve from it.
 explicit = true

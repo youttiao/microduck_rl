@@ -38,7 +38,7 @@ _TASK = "Mjlab-Velocity-Flat-MicroDuck"
 
 
 def _our_scripts():
-    pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text())
+    pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     return pyproject["project"].get("scripts", {})
 
 
@@ -76,8 +76,11 @@ def test_train_on_path_is_a_mjlab_trainer():
         "no `train` on PATH — the venv script was uninstalled and not recreated; "
         "run `uv sync --reinstall-package mjlab-microduck`."
     )
-    head = Path(exe).read_bytes()[:8192]
-    assert b"mjlab" in head, (
+    # Read the WHOLE file, not its first 8 KiB: on Windows the console-script
+    # launcher is a PE that embeds the target script path at the END of the
+    # image, so an 8 KiB window misses it. The file is a few tens of KiB.
+    blob = Path(exe).read_bytes()
+    assert b"mjlab" in blob, (
         f"`train` resolves to {exe}, which is not a mjlab trainer. bin/train was "
         "uninstalled and this is an unrelated binary from PATH."
     )
@@ -145,7 +148,7 @@ def test_interception_is_disarmed_inside_the_job(monkeypatch, fake_submit):
 
 def test_submitted_job_env_disarms_the_interception():
     """The env var above is only useful if submit() actually sets it."""
-    src = (_ROOT / "src/mjlab_microduck/hf_jobs.py").read_text()
+    src = (_ROOT / "src/mjlab_microduck/hf_jobs.py").read_text(encoding="utf-8")
     assert f'"{train_hook._IN_JOB_ENV}": "1"' in src, (
         f"submit() must put {train_hook._IN_JOB_ENV} on the job's env"
     )

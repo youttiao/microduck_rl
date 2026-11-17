@@ -10,6 +10,7 @@ motor-converted model). These tests lock the two halves together:
 """
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import mujoco
@@ -17,6 +18,15 @@ import numpy as np
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
+
+# infer_policy.py drives the keyboard in POSIX raw mode — it imports termios
+# and tty at module level and uses select() on a tty fd, none of which exist
+# on Windows. The module therefore cannot even be imported there, so these
+# tests (which all load it) have no subject on Windows.
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="infer_policy.py needs POSIX termios/tty and cannot be imported on Windows",
+)
 
 
 @pytest.fixture(scope="module")
