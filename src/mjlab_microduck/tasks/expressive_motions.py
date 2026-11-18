@@ -317,7 +317,7 @@ _V3_NOTE = ("dodge dance A (Tremendous) v3, feet planted: the same bars, bigger 
 # v3: the stand is reached at 17.4545 s (beat 32); settle_from 0.962 = 17.56 s, the gate is full from 17.74 s.
 _V3 = dict(settle_from=0.962, rate_channels=("roll", "pitch", "yaw", "dz"), hip_roll_range=0.52, v3=True)
 DATA_MOTIONS = {
-    "demo_sway": DataMotion("demo_sway", 14.96, "demo_sway.csv", note="retargeted from human motion"),
+    "DemoSway": DataMotion("DemoSway", 14.96, "demo_sway.csv", note="retargeted from human motion"),
     "Tremendous": DataMotion("Tremendous", 18.25, "tremendous_planted.csv", note=_TREMENDOUS_NOTE),
     "Tremendous-70": DataMotion("Tremendous", 18.25, "tremendous_planted.csv", trunk_scale=0.7,
                                 note=_TREMENDOUS_NOTE + "; trunk channels x0.7, head unchanged (safer variant)"),
@@ -381,6 +381,7 @@ _STEPS_NOTE = ("dodge dance A (Tremendous) WITH STEPS: slips / sways with a trun
                "steps back into the limbo and home into the sky / slip, dips lunge over the front foot; beak to the "
                "sky in bar 4 and at the end; starts and ends on the stand footprint")
 STEP_MOTIONS = {
+    "DemoWalk": StepMotion("DemoWalk", 21.88, "demo_walk.csv", note="retargeted from human motion"),
     "Tremendous-Steps": StepMotion("Tremendous-Steps", 18.25, "tremendous_steps.csv", note=_STEPS_NOTE,
                                    rate_channels=("roll", "pitch", "yaw", "dz")),
 }
