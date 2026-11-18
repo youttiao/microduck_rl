@@ -381,6 +381,8 @@ _STEPS_NOTE = ("dodge dance A (Tremendous) WITH STEPS: slips / sways with a trun
                "steps back into the limbo and home into the sky / slip, dips lunge over the front foot; beak to the "
                "sky in bar 4 and at the end; starts and ends on the stand footprint")
 STEP_MOTIONS = {
+    "SomaWalkForward": StepMotion("SomaWalkForward", 9.04, "soma_walk_forward.csv",
+                               note="from the NVIDIA SOMA retargeter"),
     "DemoWalk": StepMotion("DemoWalk", 21.88, "demo_walk.csv", note="retargeted from human motion"),
     "Tremendous-Steps": StepMotion("Tremendous-Steps", 18.25, "tremendous_steps.csv", note=_STEPS_NOTE,
                                    rate_channels=("roll", "pitch", "yaw", "dz")),
