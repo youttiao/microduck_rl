@@ -281,3 +281,159 @@ for _task_id, _make_cfg, _kw, _rl_cfg, _robot_cfg in _BACKLASH_TASKS:
         rl_cfg=_rl_cfg,
         runner_cls=MicroduckOnPolicyRunner,
     )
+
+
+# ── Ground grasp (2026-10-10): the ground-pick slot with an opening beak + a real object ──
+from pathlib import Path as _Path
+
+from .microduck_ground_grasp_env_cfg import (
+    make_microduck_ground_grasp_env_cfg,
+    MicroduckGroundGraspRlCfg,
+)
+
+
+class GroundGraspFromPickRunner(MicroduckOnPolicyRunner):
+    """Warm start from TODAY's ground-pick move (Rémi's suggestion): the actor MLP and its observation normalizer are
+    copied from the deployed ONNX (same 61 -> 512 -> 256 -> 128 -> 14 ELU network; the exporter bakes
+    (obs - mean) / std into it). The critic stays fresh (its observations differ: object, mouth, contacts), the
+    exploration std starts at INIT_STD so the inherited move is not drowned in noise, and the normalizer count is huge
+    so the inherited statistics stay put. A real resume (--agent.resume) loads over this as usual."""
+
+    INIT_ONNX = _Path(__file__).parent / "init_policies" / "alpha_ground_pick.onnx"
+    INIT_STD = 0.25
+    # A FRESH Adam moves every weight by ~lr on its first steps (m/sqrt(v) ~ sign(g)): at the cfg's 1e-3 that shifted
+    # the inherited actions by ~1 rad in ONE update (measured on the smoke run). Start low; the adaptive KL schedule
+    # raises it (x1.5 per update while KL < desired/2) once the moments are warm.
+    INIT_LR = 1e-4
+
+    def __init__(self, env, train_cfg: dict, log_dir=None, device="cpu", **kwargs):
+        super().__init__(env, train_cfg, log_dir, device, **kwargs)
+        self._init_actor_from_onnx()
+
+    def _init_actor_from_onnx(self):
+        import onnx
+        import torch
+        from onnx import numpy_helper
+
+        init = {i.name: numpy_helper.to_array(i) for i in onnx.load(str(self.INIT_ONNX)).graph.initializer}
+        actor = self.alg.actor
+        sd = actor.state_dict()
+        std_key = next(k for k in init if k.startswith("onnx::Div"))
+        std = init[std_key] - actor.obs_normalizer.eps      # the exporter bakes (obs - mean) / (std + eps)
+        new = {
+            "obs_normalizer._mean": init["obs_normalizer._mean"],
+            "obs_normalizer._std": std,
+            "obs_normalizer._var": std ** 2,
+        }
+        for k in ("mlp.0.weight", "mlp.0.bias", "mlp.2.weight", "mlp.2.bias", "mlp.4.weight", "mlp.4.bias",
+                  "mlp.6.weight", "mlp.6.bias"):
+            new[k] = init[k]
+        for k, v in new.items():
+            t = torch.as_tensor(v, dtype=sd[k].dtype, device=sd[k].device).reshape(sd[k].shape)
+            sd[k].copy_(t)
+        sd["obs_normalizer.count"].fill_(1e9)
+        sd["distribution.std_param"].fill_(self.INIT_STD)
+        actor.load_state_dict(sd)
+        self.alg.learning_rate = self.INIT_LR
+        for g in self.alg.optimizer.param_groups:
+            g["lr"] = self.INIT_LR
+        print(f"[ground_grasp] actor initialised from {self.INIT_ONNX.name} (std {self.INIT_STD}, lr {self.INIT_LR})")
+
+
+register_mjlab_task(
+    task_id="Mjlab-GroundGrasp-Flat-MicroDuck",
+    env_cfg=make_microduck_ground_grasp_env_cfg(),
+    play_env_cfg=make_microduck_ground_grasp_env_cfg(play=True),
+    rl_cfg=MicroduckGroundGraspRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
+    task_id="Mjlab-GroundGrasp-FromPick-MicroDuck",
+    env_cfg=make_microduck_ground_grasp_env_cfg(),
+    play_env_cfg=make_microduck_ground_grasp_env_cfg(play=True),
+    rl_cfg=MicroduckGroundGraspRlCfg,
+    runner_cls=GroundGraspFromPickRunner,
+)
+
+# Variant: same, plus a Gaussian pull of the beak pitch toward 60° in the grasp window (the static pose study's sweet
+# spot: both lips < 1 cm from the floor) — for when the task alone keeps today's straight-down beak.
+register_mjlab_task(
+    task_id="Mjlab-GroundGrasp-FromPickPitch60-MicroDuck",
+    env_cfg=make_microduck_ground_grasp_env_cfg(beak_pitch_pref_weight=3.0, beak_pitch_target=60.0),
+    play_env_cfg=make_microduck_ground_grasp_env_cfg(play=True, beak_pitch_pref_weight=3.0, beak_pitch_target=60.0),
+    rl_cfg=MicroduckGroundGraspRlCfg,
+    runner_cls=GroundGraspFromPickRunner,
+)
+
+# Tall objects standing up (small toys, 3-5 cm): the beak takes the top slice. Fine-tuned from a floor-grasp checkpoint.
+register_mjlab_task(
+    task_id="Mjlab-GroundGrasp-Tall-MicroDuck",
+    env_cfg=make_microduck_ground_grasp_env_cfg(tall=True),
+    play_env_cfg=make_microduck_ground_grasp_env_cfg(play=True, tall=True),
+    rl_cfg=MicroduckGroundGraspRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Flat objects (2x2-Lego-like, 0.8-1.2 cm tall): no bisector preference, RL picks the beak angle.
+register_mjlab_task(
+    task_id="Mjlab-GroundGrasp-Flat-Objects-MicroDuck",
+    env_cfg=make_microduck_ground_grasp_env_cfg(flat=True),
+    play_env_cfg=make_microduck_ground_grasp_env_cfg(play=True, flat=True),
+    rl_cfg=MicroduckGroundGraspRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+
+# ── Expressive body motions (2026-10-28): one phase-commanded one-shot per motion, feet planted, grippy feet ──
+from .expressive_motions import MOTIONS as _EXPRESSIVE_MOTIONS
+from .microduck_expressive_env_cfg import make_expressive_rl_cfg, make_microduck_expressive_env_cfg
+
+
+class ExpressiveFromPickRunner(GroundGraspFromPickRunner):
+    """Warm start from alpha_ground_pick.onnx, exactly like the ground grasp: the actor already reads the phase
+    command and balances on planted feet; the critic (reference / error / feet-offset obs) starts fresh."""
+
+
+for _name in _EXPRESSIVE_MOTIONS:
+    register_mjlab_task(
+        task_id=f"Mjlab-Expressive-{_name}-MicroDuck",
+        env_cfg=make_microduck_expressive_env_cfg(_name),
+        play_env_cfg=make_microduck_expressive_env_cfg(_name, play=True),
+        rl_cfg=make_expressive_rl_cfg(_name),
+        runner_cls=ExpressiveFromPickRunner,
+    )
+
+# From-scratch twin of the priority motion (hedge: the inherited crouch could be a hard habit to unlearn).
+register_mjlab_task(
+    task_id="Mjlab-Expressive-Sassy-Scratch-MicroDuck",
+    env_cfg=make_microduck_expressive_env_cfg("Sassy"),
+    play_env_cfg=make_microduck_expressive_env_cfg("Sassy", play=True),
+    rl_cfg=make_expressive_rl_cfg("Sassy"),
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Round 2 (2026-10-28 night): new references + velocity tracking, ALL from scratch (every warm-started r1 run dived the neck).
+from .expressive_motions import MOTIONS_R2 as _EXPRESSIVE_MOTIONS_R2
+
+for _name in _EXPRESSIVE_MOTIONS_R2:
+    register_mjlab_task(
+        task_id=f"Mjlab-Expressive-{_name}-R2-MicroDuck",
+        env_cfg=make_microduck_expressive_env_cfg(f"{_name}-R2"),
+        play_env_cfg=make_microduck_expressive_env_cfg(f"{_name}-R2", play=True),
+        rl_cfg=make_expressive_rl_cfg(f"{_name}-R2"),
+        runner_cls=MicroduckOnPolicyRunner,
+    )
+
+# Dodge dance (2026-10-29, notes/dodge): data-driven reference (motion_data/*.csv), feet planted, round 2 terms, from
+# scratch. "Tremendous" = full amplitude, "Tremendous-70" = trunk channels x0.7 with the same head.
+from .expressive_motions import DATA_MOTIONS as _EXPRESSIVE_DATA_MOTIONS
+
+for _name in _EXPRESSIVE_DATA_MOTIONS:
+    register_mjlab_task(
+        task_id=f"Mjlab-Expressive-{_name}-MicroDuck",
+        env_cfg=make_microduck_expressive_env_cfg(_name),
+        play_env_cfg=make_microduck_expressive_env_cfg(_name, play=True),
+        rl_cfg=make_expressive_rl_cfg(_name),
+        runner_cls=MicroduckOnPolicyRunner,
+    )
