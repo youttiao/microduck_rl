@@ -1,5 +1,84 @@
 # Microduck RL
 
+> ### 🌐 这是 [pollen-robotics/microduck_rl](https://github.com/pollen-robotics/microduck_rl) 的 fork
+>
+> 在上游基础上加了两块东西，**上游的原始代码一行没改**：
+>
+> | 分支 | 内容 |
+> |---|---|
+> | `develop`（默认分支） | **Windows 移植 + 表达性/踏步环境**，克隆下来就能用 |
+> | `upstream-develop` | 上游 2026-11-10 的原样，可直接 diff |
+> | `windows-expressive` | 同 `develop`，换个名字 |
+>
+> **① Windows 上装得起来、跑得动**
+>
+> 上游在 Windows 上是**坏的**：`uv sync` 会装到 **CPU 版 torch**（`2.9.1+cpu`，`torch.version.cuda is None`），
+> 于是 `torch.cuda.device_count() == 0`，mjlab 的 `select_gpus()`（`mjlab/utils/gpu.py:70`）直接
+> `IndexError`，训练第一步都进不去。
+>
+> 原因：上游注释说"x86_64 留在 PyPI 就行，因为 wheel 自带 `nvidia-*-cu12` 依赖"—— 这在 Linux 上对，
+> **Windows 上不对**：Linux 的 CUDA 是靠那些依赖包带进来的，Windows 的 torch wheel 是自包含的，
+> 而 PyPI 发的 Windows 版恰好是 CPU 那一个。
+>
+> 修法：给 win32 加一条 CUDA 索引路由（`pytorch-cu128`）：
+>
+> ```toml
+> [tool.uv.sources]
+> torch       = [{ index = "pytorch-cu128", marker = "sys_platform == 'win32'" }]
+> torchvision = [{ index = "pytorch-cu128", marker = "sys_platform == 'win32'" }]
+> ```
+>
+> **torchvision 也要一起路由**：它是 rsl-rl-lib 的传递依赖，而 uv 的 `[tool.uv.sources]` 只对
+> **直接依赖**生效，所以得把它提上来，否则 CPU 版 torchvision 会装到 CUDA torch 旁边。
+>
+> 选 **cu128** 而不是 cu130：warp 1.12.0 自带 CUDA **12.9**，torch 没有 cu129 的 Windows wheel，
+> 而 warp↔torch 的零拷贝互操作要求两边 CUDA 主版本一致。cu128 同时也是 Blackwell (sm_120) 的标准构建。
+>
+> **不需要装系统级 CUDA Toolkit** —— warp 的 Windows wheel 自带 CUDA 12.9，cu128 的 torch wheel 自带 12.8。
+>
+> **② 表达性动作 / 带脚步的训练环境**
+>
+> 上游有这两个分支，但**从没合并进 `develop`**：
+>
+> - `expressive-motions`（2026-10-30）—— 身体和头动、脚踩地不动
+> - `dance-steps`（2026-10-30）—— 同一套环境的全身版本，带接触时间表和每只脚的目标
+>
+> 这里把它们合并进来了（**零冲突**，两边都是纯新增），新增 **19 个表达性/踏步任务 + 5 个 ground-grasp 任务**：
+>
+> ```
+> Mjlab-Expressive-Sassy-MicroDuck          Mjlab-Expressive-Tremendous-MicroDuck
+> Mjlab-Expressive-Proud-MicroDuck          Mjlab-Expressive-Tremendous-70-MicroDuck
+> Mjlab-Expressive-Shy-MicroDuck            Mjlab-Expressive-Tremendous-V3-MicroDuck
+> Mjlab-Expressive-Excited-MicroDuck        Mjlab-Expressive-Tremendous-V3-Bold-MicroDuck
+> Mjlab-Expressive-Giggle-MicroDuck         Mjlab-Expressive-Tremendous-V4-MicroDuck
+> Mjlab-Expressive-Hmph-MicroDuck           Mjlab-Expressive-TremendousSteps-MicroDuck
+> Mjlab-Expressive-<你的动作>-MicroDuck      Mjlab-Expressive-TremendousSteps-Feet-MicroDuck
+> ```
+>
+> 相位 φ 走指令通道 `[cos 2πφ, sin 2πφ, 0]` —— **策略不负责计时**（上游试过让策略自己数拍子，十次全挂）。
+> 观测契约（61 维）不变，所以这些策略照样能和走路/站立策略热切换。
+>
+> 另附三个用真实重定向做出来的样例动作（`demo_sway` / `demo_walk` / `soma_walk_forward`），当回归测试用。
+>
+> **怎么用**
+>
+> ```bash
+> git clone https://github.com/youttiao/microduck_rl.git
+> cd microduck_rl
+> uv sync
+> uv run list-envs
+> uv run train Mjlab-Expressive-Sassy-MicroDuck --env.scene.num-envs 4096
+> ```
+>
+> **Windows 上再补一步**：先把 `torch` / `torchvision` 路由到 cu128 索引（就是上面那两行），
+> 否则装到 CPU 版 torch。完整说明见
+> **[youttiao/microduck-rl-windows](https://github.com/youttiao/microduck-rl-windows)** 的
+> `docs/Windows训练环境.md`，那里有完整的坑清单、重定向工具链和社区资源调研。
+>
+> **测试**：`uv run --with pytest pytest tests/ -q` → **390 passed, 4 skipped, 0 failed**
+>
+> 版权仍是上游的 Apache-2.0；机器人的 3D 模型文件（`*.stl`）是 **CC BY-NC-SA 4.0（非商用）**。
+
 <img width="2215" height="884" alt="image" src="https://github.com/user-attachments/assets/5db7cc83-b3ce-4f7c-83f0-0572a63baed7" />
 
 
