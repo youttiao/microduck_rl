@@ -236,6 +236,10 @@ src/mjlab_microduck/
 ├── train_cli.py                      # `train` script (identical to mjlab's)
 ├── train_hook.py                     # intercepts `train ... --hf-jobs`
 └── hf_jobs.py                        # Hugging Face Jobs submission
+
+scripts/retarget/                     # human motion -> the "Tremendous" reference
+                                      # channels the expressive/stepping envs track
+                                      # (see scripts/retarget/README.md)
 ```
 
 Conventions worth knowing:
