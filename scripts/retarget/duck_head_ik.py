@@ -275,6 +275,12 @@ class DuckHeadIK:
         seeds = [self.seed(target_R, 0.5, 0), self.seed(target_R, 0.5, 1),
                  self.seed(target_R, 0.0, 0), self.seed(target_R, 1.0, 0)]
         if q_init is not None:
+            # The warm start (the previous frame) is almost always the best
+            # one, so try it alone first and only pay for the others if it
+            # did not land on the target.
+            cand = self._dls(target_R, np.asarray(q_init, dtype=float), iters, damping)
+            if cand[1] <= 0.03:
+                return cand
             seeds.insert(0, np.asarray(q_init, dtype=float))
         best: tuple[np.ndarray, float] | None = None
         for s in seeds:

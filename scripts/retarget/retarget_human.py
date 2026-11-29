@@ -70,19 +70,24 @@ REF_CHANNELS = ("roll", "pitch", "yaw", "dz",
 JOINT_ALIASES = {
     "pelvis":     ("pelvis", "root", "hips", "hip", "pelvis_joint"),
     "head":       ("head", "head_joint"),
-    "neck":       ("neck", "neck_joint", "base_of_spine", "spine", "spine1", "spine2"),
-    "l_hip":      ("left_hip", "l_hip", "hip_l", "leftupleg"),
-    "r_hip":      ("right_hip", "r_hip", "hip_r", "rightupleg"),
+    "neck":       ("neck", "neck_joint", "base_of_spine", "spine", "spine1", "spine2",
+                   "lowerneck", "upperneck"),
+    "l_hip":      ("left_hip", "l_hip", "hip_l", "leftupleg", "lhipjoint"),
+    "r_hip":      ("right_hip", "r_hip", "hip_r", "rightupleg", "rhipjoint"),
     # LAFAN1's "LeftShoulder" is a clavicle; the shoulder JOINT position is
     # "LeftArm", so that one has to win.
-    "l_shoulder": ("leftarm", "left_shoulder", "l_shoulder", "shoulder_l"),
-    "r_shoulder": ("rightarm", "right_shoulder", "r_shoulder", "shoulder_r"),
-    "l_foot":     ("left_foot", "l_foot", "foot_l", "left_ankle", "l_ankle"),
-    "r_foot":     ("right_foot", "r_foot", "foot_r", "right_ankle", "r_ankle"),
+    "l_shoulder": ("leftarm", "left_shoulder", "l_shoulder", "shoulder_l",
+                   "lhumerus", "lclavicle"),
+    "r_shoulder": ("rightarm", "right_shoulder", "r_shoulder", "shoulder_r",
+                   "rhumerus", "rclavicle"),
+    "l_foot":     ("left_foot", "l_foot", "foot_l", "left_ankle", "l_ankle", "lfoot"),
+    "r_foot":     ("right_foot", "r_foot", "foot_r", "right_ankle", "r_ankle", "rfoot"),
     "l_ear":      ("left_ear", "l_ear", "ear_l"),
     "r_ear":      ("right_ear", "r_ear", "ear_r"),
-    "l_toe":      ("left_toe", "l_toe", "toe_l", "lefttoe", "lefttoebase", "left_foot_tip"),
-    "r_toe":      ("right_toe", "r_toe", "toe_r", "righttoe", "righttoebase", "right_foot_tip"),
+    "l_toe":      ("left_toe", "l_toe", "toe_l", "lefttoe", "lefttoebase", "left_foot_tip",
+                   "ltoes"),
+    "r_toe":      ("right_toe", "r_toe", "toe_r", "righttoe", "righttoebase", "right_foot_tip",
+                   "rtoes"),
 }
 
 # The 12 step channels the expressive env reads, in the CSV's order.
@@ -313,9 +318,13 @@ def load_joints(path: Path, fps: float | None = None
     sidecar = p.with_suffix(".joints.json")
     if sidecar.exists():
         d = json.loads(sidecar.read_text(encoding="utf-8"))
-        names = [str(x) for x in d["joint_names"]]
+        if isinstance(d, list):
+            # A bare list of joint names.
+            names = [str(x) for x in d]
+        else:
+            names = [str(x) for x in d["joint_names"]]
         if fps is None:
-            fps = float(d.get("fps", 30.0))
+            fps = float(d.get("fps", 30.0)) if isinstance(d, dict) else 30.0
     if p.suffix == ".npy":
         return np.load(p).astype(np.float64), (fps or 30.0), names, None
     if p.suffix == ".npz":
@@ -327,7 +336,15 @@ def load_joints(path: Path, fps: float | None = None
             arr = next(z[k] for k in z.files if z[k].ndim == 3 and z[k].shape[-1] == 3)
         if fps is None:
             fps = float(z["fps"]) if "fps" in z else 30.0
-        return np.asarray(arr, dtype=np.float64), fps, names, None
+        rot = None
+        if "rotations" in z:
+            # The joint rotations, for the head's twist: a head is one rigid
+            # body, so its yaw and roll cannot be recovered from positions.
+            rot = np.asarray(z["rotations"], dtype=np.float64)
+            rot_names = ([str(x) for x in z["rot_names"]] if "rot_names" in z
+                         else names)
+        return np.asarray(arr, dtype=np.float64), fps, names, \
+            ((rot, rot_names) if rot is not None else None)
     if p.suffix == ".json":
         d = json.loads(p.read_text(encoding="utf-8"))
         if fps is None:

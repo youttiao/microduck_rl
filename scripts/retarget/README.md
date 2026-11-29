@@ -10,8 +10,10 @@ scripts/retarget/
 ├── duck_head_ik.py          head orientation -> the four neck joint angles,
 │                            solved numerically against the real MJCF
 ├── bvh.py                   BVH reader: hierarchy + forward kinematics
+├── asf_amc.py               CMU's ASF/AMC -> joint positions + rotations
 ├── make_motion_library.py   a directory of motions -> CSVs + task registrations
-├── build_lafan1_library.py  the LAFAN1 clips -> a motion library
+├── build_lafan1_library.py  the LAFAN1 clips -> a motion library (local only)
+├── build_cmu_library.py     the CMU clips -> a motion library (publishable)
 ├── install_motions.py       copy the CSVs in and register the tasks (idempotent)
 ├── soma_to_motionlib.py     NVIDIA SOMA's CSV -> the same format
 ├── test_retarget.py         ground-truth test: trunk / head / height
@@ -74,6 +76,39 @@ install cannot be committed by accident. The same applies to the AMASS
 family (academic, non-commercial, no redistribution): retargeting does not
 clear the licence. CMU's mocap and OpenCap (CC BY 4.0) are the clean
 sources if the library has to be shared.
+
+## A real dataset: CMU (publishable)
+
+CMU's Graphics Lab Motion Capture Database says it plainly: *"This dataset
+of motions is free for all uses."* So the CMU-derived motions in
+`motion_data/Cmu*.csv` **can** be redistributed -- they are the library to
+publish.
+
+CMU stopped serving BVH, so the clips come as ASF/AMC and
+`asf_amc.py` reads them directly into joint positions and joint rotations.
+The ASF's `:units length 0.45` does **not** mean 0.45 m per unit (that would
+make a femur five metres long); the scale is measured from the skeleton
+instead, the same way the BVH reader does it.
+
+```bash
+mkdir -p cmu_raw && cd cmu_raw
+for s in 01 05 09 17 43; do
+  curl -O "http://mocap.cs.cmu.edu/subjects/$s/$s.asf"
+done
+for s in 01 05 09 17 43; do for t in 01 02 05 08; do
+  curl -f -O "http://mocap.cs.cmu.edu/subjects/$s/${s}_${t}.amc" || rm -f ${s}_${t}.amc
+done; done
+
+uv run python scripts/retarget/build_cmu_library.py \
+    --src cmu_raw --out ../retargeted/cmu
+uv run python scripts/retarget/install_motions.py \
+    --src ../retargeted/cmu --repo . \
+    --note "retargeted from CMU Graphics Lab mocap (free for all uses)"
+```
+
+The trial codes are **subject-specific** (trial 1 of subject 17 is "walk
+with anger", trial 1 of subject 9 is "run"), so the library names carry the
+subject and the trial: `Cmu05T01Walk`, `Cmu09T02Run`, `Cmu17T05Hobble`.
 
 ## What the retargeter does
 
