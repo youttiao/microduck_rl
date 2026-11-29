@@ -21,11 +21,31 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from duck_head_ik import DuckHeadIK  # noqa: E402
+
+
+def _find_xml() -> str:
+    """The duck's MJCF, found relative to this file or the working directory.
+
+    The tests live in two places (the training repo's scripts/retarget/ and
+    the standalone workspace repo), and neither is the working directory
+    by default.
+    """
+    here = Path(__file__).resolve().parent
+    rel = Path("src/mjlab_microduck/robot/microduck/robot_groundcontact.xml")
+    for base in (here.parent.parent, Path.cwd(), here.parent, here,
+                 here.parent.parent.parent):
+        if not base:
+            continue
+        for cand in (base / rel, base / "repos" / "microduck_rl" / rel):
+            if cand.exists():
+                return str(cand)
+    return str(rel)
+
 from retarget_human import (  # noqa: E402
     DUCK_LEG_LENGTH, REFERENCE_FOOT_TRAVEL, STEP_COLS, retarget,
 )
 
-XML = "src/mjlab_microduck/robot/microduck/robot_groundcontact.xml"
+XML = _find_xml()
 
 SKELETON = {
     "pelvis":     (0.00,  0.00, 0.00),
