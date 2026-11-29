@@ -28,6 +28,11 @@ artifacts/
 src/mjlab_microduck/robot/microduck.bak/*
 src/mjlab_microduck/robot/microduck_test/*
 data/
+
+# Retargeted human motions (LAFAN1 is CC BY-NC-ND: no derivatives may be
+# distributed). Generate them locally with tools/install_motions.py -- they
+# are useful for training but must never be committed.
+src/mjlab_microduck/tasks/motion_data/*_subject*.csv
 *.pt
 
 claude_experiments/
