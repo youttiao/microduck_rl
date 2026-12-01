@@ -475,7 +475,9 @@ def _render_preview(
     Returns the clip and the report.
     """
     sim_root = _sim_root(cfg)
-    render_dir = workdir / "render"
+    # The folder is named after the policy: the renderer names a policy after the folder it
+    # was given, and that name goes into the report the site shows beside the video.
+    render_dir = workdir / "render" / (cfg.name or "policy")
     (render_dir / "params").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(onnx_path, render_dir / m.POLICY_FILE)
     (render_dir / "manifest.json").write_text(m.dump_manifest(manifest))

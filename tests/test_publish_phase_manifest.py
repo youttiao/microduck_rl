@@ -743,6 +743,9 @@ def test_the_preview_is_rendered_from_the_manifest_and_the_trained_period(tmp_pa
     # The renderer was pointed at a folder holding the manifest, the weights and the
     # training config — not at the run directory.
     assert set(fake.folder) == {"policy.onnx", "manifest.json", "params/env.yaml"}
+    # The folder is named after the policy, because the renderer names a policy after the
+    # folder it was given, and that name goes into the report the site shows.
+    assert Path(fake.cmd[fake.cmd.index("--onnx") + 1]).parent.name == "cmu43-walk"
     rendered_manifest = json.loads(fake.folder["manifest.json"])
     # The manifest the renderer saw is the one that gets published.
     published = json.loads((tmp_path / "publish-cmu43-walk" / "manifest.json").read_text())

@@ -287,9 +287,14 @@ uv run publish --onnx output.onnx --repo <user>/microduck-flamingo \
 # A new gait for a slot
 uv run publish --onnx output.onnx --repo <user>/microduck-my-walk --kind perpetual --slot walk
 
-# Ship a rollout video too: uploaded as media/preview.mp4 (the path `robotctl policy search`
-# looks for first) and replay.mp4. The renderer is the microduck-sim repo, next door.
-uv run --project ../microduck-sim scripts/render_policy.py --onnx output.onnx --out media/bow.mp4
+# Ship a rollout video too. The canonical preview — media/preview.mp4, the path
+# `robotctl policy search` looks for first — is rendered by the simulator in the microduck-sim
+# repo, next door: the duck under the daemon's own rules. A training-time replay goes to
+# replay.mp4 (the Hub's replay widget) instead.
+uv run publish --onnx output.onnx --repo <user>/microduck-bow --kind episodic --duration-s 4.0 \
+    --render-preview
+# or, if you rendered it yourself:
+uv run --project ../microduck-sim render-policy --onnx output.onnx --out media/bow.mp4
 uv run publish --onnx output.onnx --repo <user>/microduck-bow --kind episodic --duration-s 4.0 \
     --video media/bow.mp4
 
