@@ -262,7 +262,27 @@ uv run publish --from-run-dir logs/rsl_rl/<exp>/<run> \
 ```
 
 渲染器在 `microduck-sim` 仓库里（`$MICRODUCK_SIM`，默认找同级目录；
-`--sim-repo` 可以指到别处）。它读的是**一个文件夹**：
+`--sim-repo` 可以指到别处）。**训练机上也得有一份** —— 预览是在训练机上渲的，
+服务器渲不动（无头软件光栅化一帧 2.7 秒，一条策略要挂 5 分钟）。
+
+Windows 那台训练机上要做的：
+
+```powershell
+cd <父目录>                      # 和 microduck_rl 同一个父目录
+git clone https://github.com/youttiao/microduck-sim.git
+cd microduck-sim
+uv sync                          # 装 mujoco / onnxruntime / bam
+```
+
+`microduck-sim` 钉死 `requires-python = ">=3.12,<3.13"`（bam 的要求），
+uv 会自己拉一个 CPython 3.12；`uv.lock` 里 `win_amd64` 的 wheel 都钉好了，
+Windows 上直接能用。渲染走 WGL（Windows 自带 GL 上下文），
+**不用管 `MUJOCO_GL`** —— 那是 Linux 无头机器上的事。
+
+`publish` 跑渲染器的方式是 `uv run --project <microduck-sim>`，
+第一次会现建环境，慢一点；之后有缓存。
+
+它读的是**一个文件夹**：
 
 ```
 <folder>/policy.onnx        # 权重
