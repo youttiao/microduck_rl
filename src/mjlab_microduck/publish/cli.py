@@ -27,7 +27,7 @@ import re
 import shutil
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, NoReturn
 
@@ -39,8 +39,10 @@ from mjlab_microduck.publish import manifest as m
 @dataclass(frozen=True)
 class PublishConfig:
     # -- where it goes
-    repo: str
-    """Hub repo id, `<user-or-org>/microduck-<name>`. Created (private) if it does not exist."""
+    repo: str | None = None
+    """Hub repo id. `<owner>/<name>`, or a bare `<name>` to publish under the account you are
+    logged in as. Leave it out and it becomes `<owner>/microduck-<name>` for that account,
+    with the name from `--name`. Created (private) if it does not exist."""
     kind: Literal["episodic", "perpetual", "scripted"] = "episodic"
     """episodic: runs `duration_s` and comes back on its own. perpetual: holds until told.
     scripted: the daemon interrupts it (the posture-flag family)."""
@@ -140,6 +142,58 @@ def _fail(msg: str) -> NoReturn:
     sys.exit(2)
 
 
+def _training_provenance() -> dict:
+    """Where the weights came from.
+
+    The repo is the checkout's own `origin` remote, not a constant: a policy trained in a
+    fork must not claim it came from upstream — provenance that names the wrong repo is
+    worse than none.
+    """
+    return {"repo": m.remote_repo() or m.DEFAULT_REPO, **m.git_provenance()}
+
+
+def _default_owner() -> str | None:
+    """The account the cached Hub token belongs to — where an upload goes when no owner is
+    given. `None` when there is no token, or the Hub cannot be reached."""
+    try:
+        from huggingface_hub import HfApi
+
+        account = HfApi().whoami()
+    except Exception:  # noqa: BLE001 - any failure here just means "no owner we can see"
+        return None
+    if isinstance(account, dict):
+        name = account.get("name")
+        if isinstance(name, str) and name:
+            return name
+    return None
+
+
+def _resolve_repo(cfg: PublishConfig) -> tuple[str, str]:
+    """(repo id, policy name).
+
+    An explicit `<owner>/<name>` is taken as it stands. A bare name, or no repo at all,
+    means the account you are logged in as — falling back to the checkout's own remote when
+    the Hub cannot be reached.
+    """
+    if cfg.repo and "/" in cfg.repo:
+        return cfg.repo, (cfg.name or _default_name(cfg.repo))
+
+    owner = _default_owner()
+    if owner is None:
+        remote = m.remote_repo()
+        owner = remote.split("/")[0] if remote else None
+    if owner is None:
+        _fail(
+            "cannot work out which account to publish under: give --repo <owner>/<name>, "
+            "or log in with `hf auth login`"
+        )
+    if cfg.repo:
+        return f"{owner}/{cfg.repo}", (cfg.name or _default_name(cfg.repo))
+    if not cfg.name:
+        _fail("give --repo <owner>/<name>, or --name <name> (the repo id is built from it)")
+    return f"{owner}/microduck-{cfg.name}", cfg.name
+
+
 def _latest_checkpoint(run_dir: Path, not_after: float | None = None) -> tuple[Path, int] | None:
     """The newest `model_<N>.pt` in a run directory, and its iteration.
 
@@ -172,13 +226,13 @@ def _task_id_for_run_dir(run_dir: Path) -> str | None:
     try:
         import mjlab.tasks  # noqa: F401  (populates the registry)
         from mjlab.tasks.registry import list_tasks, load_rl_cfg
-    except Exception:  # pragma: no cover - the registry needs the full mjlab install
+    except Exception:  # noqa: BLE001 - the registry needs the full mjlab install
         return None
     matches = []
     for task_id in list_tasks():
         try:
             cfg = load_rl_cfg(task_id)
-        except Exception:
+        except Exception:  # noqa: BLE001, S112 - a task we cannot load is not a match
             continue
         if getattr(cfg, "experiment_name", None) == experiment:
             matches.append(task_id)
@@ -205,7 +259,7 @@ def _resolve_from_run_dir(cfg: PublishConfig, workdir: Path) -> tuple[Path, dict
             "(no unique experiment_name in the registry); pass --task <id>"
         )
 
-    training: dict = {"repo": "pollen-robotics/microduck_rl", **m.git_provenance()}
+    training: dict = _training_provenance()
     training["task_id"] = task_id
     training["run"] = run_dir.name
 
@@ -261,7 +315,7 @@ def _resolve_weights(cfg: PublishConfig, workdir: Path) -> tuple[Path, dict]:
                 "with --wandb-run-path/--checkpoint-file"
             )
 
-    training: dict = {"repo": "pollen-robotics/microduck_rl", **m.git_provenance()}
+    training: dict = _training_provenance()
     if cfg.onnx is not None:
         src = Path(cfg.onnx)
         training["source_file"] = src.name
@@ -333,9 +387,8 @@ def _default_name(repo: str) -> str:
 
 
 def run(cfg: PublishConfig) -> int:
-    if "/" not in cfg.repo:
-        _fail("--repo must be `<user-or-org>/<name>`")
-    name = cfg.name or _default_name(cfg.repo)
+    repo_id, name = _resolve_repo(cfg)
+    cfg = replace(cfg, repo=repo_id, name=name)
     video = Path(cfg.video) if cfg.video is not None else None
     if video is not None and (not video.is_file() or video.suffix.lower() != ".mp4"):
         _fail(f"--video {cfg.video}: expected an existing .mp4 file")

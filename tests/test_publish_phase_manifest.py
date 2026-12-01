@@ -355,3 +355,106 @@ def test_two_sources_are_refused(kwargs):
         run(PublishConfig(repo="u/microduck-x", kind="episodic", **kwargs))
     assert exit_info.value.code == 2
 
+
+# -- provenance says where the code actually is ---------------------------------------------------
+
+
+def test_the_provenance_repo_is_the_checkout_not_a_constant():
+    """A policy trained in a fork must not claim it came from upstream: provenance that
+    names the wrong repo is worse than no provenance."""
+    remote = m.remote_repo()
+    assert remote == "youttiao/microduck_rl"
+    assert remote != m.DEFAULT_REPO
+
+
+def test_the_published_provenance_names_the_checkout(tmp_path, monkeypatch):
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert run(PublishConfig(
+        repo="u/microduck-cmu43-walk",
+        kind="episodic",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457142857142858,
+        dry_run=True,
+    )) == 0
+    written = json.loads((tmp_path / "publish-cmu43-walk" / "manifest.json").read_text())
+    assert written["training"]["repo"] == m.remote_repo()
+
+
+def test_the_repo_id_takes_its_owner_from_the_account_you_are_logged_in_as(monkeypatch):
+    from mjlab_microduck.publish import cli
+
+    monkeypatch.setattr(cli, "_default_owner", lambda: "someone")
+    repo_id, name = cli._resolve_repo(cli.PublishConfig(name="cmu43-walk"))
+    assert repo_id == "someone/microduck-cmu43-walk"
+    assert name == "cmu43-walk"
+    # A bare repo name keeps its name and takes the same owner.
+    repo_id, name = cli._resolve_repo(cli.PublishConfig(repo="microduck-other"))
+    assert repo_id == "someone/microduck-other"
+    assert name == "other"
+
+
+def test_an_explicit_owner_is_left_alone(monkeypatch):
+    from mjlab_microduck.publish import cli
+
+    def _no_network() -> str | None:
+        raise AssertionError("an explicit owner must not need the Hub")
+
+    monkeypatch.setattr(cli, "_default_owner", _no_network)
+    repo_id, name = cli._resolve_repo(cli.PublishConfig(repo="someone/microduck-x"))
+    assert repo_id == "someone/microduck-x"
+    assert name == "x"
+
+
+def test_without_a_name_or_a_repo_there_is_nothing_to_publish_to(monkeypatch):
+    from mjlab_microduck.publish import cli
+
+    monkeypatch.setattr(cli, "_default_owner", lambda: "someone")
+    with pytest.raises(SystemExit) as exit_info:
+        cli._resolve_repo(cli.PublishConfig())
+    assert exit_info.value.code == 2
+
+
+# -- the entry pose the daemon can read -----------------------------------------------------------
+
+
+def test_the_publisher_refuses_an_entry_pose_the_daemon_cannot_read():
+    """The daemon knows `standing` and `seated` (`sitting` is an alias). Anything else reads
+    as absent, which means standing — a seated policy written that way is refused from the
+    seat, the one pose it works in."""
+    with pytest.raises(m.ManifestError, match="entry_pose"):
+        m.build_manifest(
+            name="x", kind="episodic", description="d", duration_s=1.0,
+            entry_pose="sitting, after the official alpha_sitstand policy sits the duck down",
+        )
+
+
+def test_sitting_is_written_as_the_canonical_seated():
+    built = m.build_manifest(
+        name="x", kind="episodic", description="d", duration_s=1.0, entry_pose="Sitting",
+    )
+    assert built["entry_pose"] == "seated"
+    assert m.build_manifest(
+        name="x", kind="episodic", description="d", duration_s=1.0, entry_pose="standing",
+    )["entry_pose"] == "standing"
+
+
+def test_the_idle_is_always_exactly_three_numbers():
+    """`Option<[f64; 3]>` in the daemon: a wrong length silently discards the whole manifest."""
+    built = m.build_manifest(name="x", kind="episodic", description="d", duration_s=1.0)
+    assert built["command"]["idle"] == [0.0, 0.0, 0.0]
+    assert len(built["command"]["idle"]) == 3
+    with pytest.raises(m.ManifestError, match="idle"):
+        m.build_manifest(name="x", kind="episodic", description="d", duration_s=1.0, idle=(0.0, 0.0))
+
+
+def test_the_model_card_uses_the_right_article():
+    skill = m.build_manifest(name="x", kind="episodic", description="d", duration_s=1.0)
+    gait = m.build_manifest(name="x", kind="perpetual", description="d", slot="walk")
+    assert "An **episodic** policy" in m.render_readme(skill, "u/microduck-x")
+    assert "A **perpetual** policy" in m.render_readme(gait, "u/microduck-x")
+
+

@@ -70,9 +70,37 @@ SLOTS: tuple[str, ...] = ("walk", "stand", "sitstand", "ground_pick", "kick_left
 # channel, and it decides the install instructions the reader gets.
 INSTALL_CLASSES: tuple[str, ...] = ("a", "b", "c", "s")
 
+# Where the training code lives, when the checkout has no readable remote. A policy published
+# from a fork says the fork's name instead — see `remote_repo`.
+DEFAULT_REPO = "pollen-robotics/microduck_rl"
+
+# The daemon's `EntryPose::from_manifest` vocabulary. `sitting` is honoured as an alias for
+# `seated`, because it is what people write; anything else reads as ABSENT, which means
+# standing — the single most dangerous silent failure in the manifest.
+ENTRY_POSES: tuple[str, ...] = ("standing", "seated")
+ENTRY_POSE_ALIASES: dict[str, str] = {"standing": "standing", "seated": "seated", "sitting": "seated"}
+
 
 class ManifestError(ValueError):
     """A manifest that the daemon would refuse, or that would load and run wrongly."""
+
+
+def normalise_entry_pose(value: str) -> str:
+    """The daemon's entry-pose vocabulary, and nothing else.
+
+    `EntryPose::from_manifest` trims and lowercases, then knows `standing` and `seated`
+    (`sitting` is an alias). **Anything else reads as ABSENT, which means standing** — so a
+    seated policy that writes a sentence about the seat is installed standing and refused
+    from the seat, the one pose it works in. The publisher refuses that here instead.
+    """
+    text = (value or "").strip().lower()
+    pose = ENTRY_POSE_ALIASES.get(text)
+    if pose is None:
+        raise ManifestError(
+            f"entry_pose {value!r} is not a pose the daemon knows; it reads as absent, which "
+            f"means standing. Use one of {ENTRY_POSES}."
+        )
+    return pose
 
 
 @dataclass(frozen=True)
@@ -80,7 +108,7 @@ class Provenance:
     """Where the weights came from. Display-only for the daemon; the part people skip by hand."""
 
     task_id: str | None = None
-    repo: str = "pollen-robotics/microduck_rl"
+    repo: str = field(default_factory=lambda: remote_repo() or DEFAULT_REPO)
     commit: str | None = None
     branch: str | None = None
     dirty: bool | None = None
@@ -95,6 +123,35 @@ class Provenance:
 
 def _now_utc() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def remote_repo(repo_root: Path | None = None) -> str | None:
+    """`<owner>/<name>` of the checkout's `origin` remote — where the code actually is.
+
+    Provenance that names the wrong repo is worse than no provenance: a policy trained in a
+    fork must not say it came from upstream. `None` outside git, or when the remote is not a
+    GitHub-shaped URL.
+    """
+    root = str(repo_root or Path(__file__).resolve().parents[3])
+    try:
+        out = subprocess.run(
+            ["git", "-C", root, "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    url = out.stdout.strip().removesuffix(".git")
+    if not url:
+        return None
+    if "://" not in url and ":" in url:
+        url = url.split(":", 1)[1]  # git@github.com:<owner>/<name>
+    parts = [p for p in url.split("/") if p]
+    if len(parts) < 2:
+        return None
+    return f"{parts[-2]}/{parts[-1]}"
 
 
 def git_provenance(repo_root: Path | None = None) -> dict[str, Any]:
@@ -277,6 +334,7 @@ def build_manifest(
         raise ManifestError(f"action_scale {action_scale} is outside (0, 2]")
     if len(idle) != 3:
         raise ManifestError("idle is a 3-vector twist")
+    entry_pose = normalise_entry_pose(entry_pose)
 
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -585,6 +643,7 @@ def render_readme(manifest: dict[str, Any], repo_id: str, base_model: str | None
         timing = "Runs until told otherwise" + (
             f" — a gait for the `{slot}` slot." if slot else " — a gait, loaded into a policy slot."
         )
+    article = "An" if kind[:1].lower() in "aeiou" else "A"
     lines = [
         "---",
         "tags:",
@@ -603,7 +662,7 @@ def render_readme(manifest: dict[str, Any], repo_id: str, base_model: str | None
         "",
         description,
         "",
-        f"A **{kind}** policy for the [microduck](https://github.com/pollen-robotics/microduck) "
+        f"{article} **{kind}** policy for the [microduck](https://github.com/pollen-robotics/microduck) "
         f"({OBS_LEN}-D observation, {ACTION_LEN} actions, {ROBOT['control_hz']} Hz). {timing}",
         "",
         "## Run it on a robot",

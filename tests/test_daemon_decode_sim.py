@@ -266,6 +266,73 @@ def test_a_set_shaped_manifest_says_the_array_is_ignored():
     assert any("policies" in note for note in result.notes)
 
 
+# -- the contract the simulator asserts by name ---------------------------------------------------
+
+
+def _assertion(result, what: str) -> tuple[bool, str]:
+    for name, passed, why in result.assertions:
+        if name == what:
+            return passed, why
+    raise AssertionError(f"no assertion named {what!r}: {result.assertions}")
+
+
+def test_the_idle_length_is_asserted_by_name():
+    """`Option<[f64; 3]>`: a wrong length discards the WHOLE manifest, with no log line."""
+    manifest = json.loads(json.dumps(FLAMINGO))
+    result = sim.decode_manifest(manifest)
+    passed, why = _assertion(result, "command.idle is exactly three numbers")
+    assert passed
+    assert "[0, 0, 0]" in why
+
+    manifest["command"]["idle"] = [0.0, 0.0]
+    result = sim.decode_manifest(manifest)
+    passed, why = _assertion(result, "command.idle is exactly three numbers")
+    assert not passed
+    assert "EMPTY manifest" in why
+    assert result.discarded
+
+
+def test_the_entry_pose_is_asserted_by_name():
+    """`standing` or `seated` (`sitting` is an alias). Anything else reads as absent, which
+    means standing — a seated policy installed that way is refused from the seat."""
+    manifest = json.loads(json.dumps(FLAMINGO))
+    result = sim.decode_manifest(manifest)
+    passed, why = _assertion(result, "entry_pose is a pose the daemon knows")
+    assert passed
+    assert "standing" in why
+
+    manifest["entry_pose"] = "sitting, after the official alpha_sitstand policy sits the duck down"
+    result = sim.decode_manifest(manifest)
+    passed, why = _assertion(result, "entry_pose is a pose the daemon knows")
+    assert not passed
+    assert "reads as ABSENT" in why
+
+
+def test_sitting_is_an_alias_the_daemon_honours():
+    manifest = json.loads(json.dumps(FLAMINGO))
+    manifest["entry_pose"] = "Sitting"
+    result = sim.decode_manifest(manifest)
+    passed, _ = _assertion(result, "entry_pose is a pose the daemon knows")
+    assert passed
+
+
+def test_the_assertions_are_reported_even_when_the_manifest_is_discarded():
+    """They are read off the raw file, so a discarded manifest still says what was wrong."""
+    manifest = json.loads(json.dumps(FLAMINGO))
+    manifest["command"]["idle"] = [0.0, 0.0]
+    manifest["entry_pose"] = "perched"
+    result = sim.decode_manifest(manifest)
+    assert result.discarded
+    assert not result.assertions_ok
+    assert len(result.assertions) == 2
+
+
+def test_a_good_manifest_passes_every_assertion():
+    result = sim.decode_manifest(FLAMINGO)
+    assert result.assertions_ok
+    assert result.accepted
+
+
 # -- the command line ----------------------------------------------------------------------------
 
 
@@ -274,6 +341,14 @@ def test_the_command_line_fails_on_a_mangled_manifest(tmp_path, capsys):
     bad.write_text(json.dumps({**FLAMINGO, "command": {"idle": [0.0, 0.0]}}))
     assert sim.main([str(bad)]) == 1
     assert "DISCARDED" in capsys.readouterr().out
+
+
+def test_the_command_line_fails_on_an_entry_pose_the_daemon_cannot_read(tmp_path):
+    bad = tmp_path / "manifest.json"
+    manifest = json.loads(json.dumps(FLAMINGO))
+    manifest["entry_pose"] = "perched on a shelf"
+    bad.write_text(json.dumps(manifest))
+    assert sim.main([str(bad)]) == 1
 
 
 def test_the_command_line_passes_on_a_good_one(tmp_path):

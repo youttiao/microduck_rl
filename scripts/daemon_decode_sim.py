@@ -156,6 +156,61 @@ def _check(value: Any, rust_type: str, where: str) -> None:
         raise TypeMismatch(f"{where}: unknown type {rust_type}")
 
 
+def _contract_assertions(data: Any) -> list[tuple[str, bool, str]]:
+    """The two things a manifest has to carry, checked by name.
+
+    * `command.idle` is `Option<[f64; 3]>` in the daemon's Rust parser. A wrong length makes
+      `serde_json::from_slice` fail, `unwrap_or_default()` hands back an EMPTY manifest, and
+      every field is lost — with no log line at that site. The policy still downloads and
+      still runs, just with nothing in its manifest.
+    * `entry_pose` is `standing` or `seated` (`sitting` is an alias the daemon honours).
+      Anything else reads as ABSENT, which means standing — so a seated policy written that
+      way is installed standing and refused from the seat, the one pose it works in.
+    """
+    checks: list[tuple[str, bool, str]] = []
+    if not isinstance(data, dict):
+        return checks
+
+    command = data.get("command")
+    idle = command.get("idle") if isinstance(command, dict) else None
+    if idle is None:
+        checks.append((
+            "command.idle is exactly three numbers", True,
+            "not present — the daemon then has no unwind twist",
+        ))
+    elif (
+        isinstance(idle, list)
+        and len(idle) == 3
+        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in idle)
+    ):
+        checks.append(("command.idle is exactly three numbers", True, f"{idle}"))
+    else:
+        count = len(idle) if isinstance(idle, list) else "a non-list"
+        checks.append((
+            "command.idle is exactly three numbers", False,
+            f"it has {count}; the daemon's Option<[f64; 3]> rejects it, serde_json::from_slice "
+            "fails, and unwrap_or_default() hands back an EMPTY manifest — every field is "
+            "silently lost, with no log line",
+        ))
+
+    pose = data.get("entry_pose")
+    if pose is None:
+        checks.append((
+            "entry_pose is a pose the daemon knows", True, "absent — the daemon reads it as standing",
+        ))
+    elif isinstance(pose, str) and pose.strip().lower() in ("standing", "seated", "sitting"):
+        checks.append((
+            "entry_pose is a pose the daemon knows", True, f"{pose.strip().lower()!r}",
+        ))
+    else:
+        checks.append((
+            "entry_pose is a pose the daemon knows", False,
+            f"{pose!r} reads as ABSENT, which means standing; a seated policy written that way "
+            "is refused from the seat, the one pose it works in",
+        ))
+    return checks
+
+
 @dataclass
 class DecodeResult:
     """What the daemon would see, and what it would do about it."""
@@ -174,6 +229,8 @@ class DecodeResult:
     commands: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    assertions: list[tuple[str, bool, str]] = field(default_factory=list)
+    """Named contract checks: (what, passed, why)."""
 
     @property
     def accepted(self) -> bool:
@@ -183,6 +240,10 @@ class DecodeResult:
     @property
     def installable_as_skill(self) -> bool:
         return self.accepted and self.add_refusal is None
+
+    @property
+    def assertions_ok(self) -> bool:
+        return all(passed for _, passed, _ in self.assertions)
 
 
 def _entry_pose(manifest: dict[str, Any], warnings: list[str]) -> str:
@@ -240,6 +301,7 @@ def _install_class(manifest: dict[str, Any], raw_slot: Any = None) -> tuple[str 
 def decode_manifest(data: Any, repo_id: str | None = None) -> DecodeResult:
     """Run the daemon's decode over a parsed manifest and report what it would do."""
     result = DecodeResult()
+    result.assertions = _contract_assertions(data)
 
     # -- the read itself. A type error anywhere loses the whole manifest. -------------------
     if not isinstance(data, dict):
@@ -386,6 +448,8 @@ def decode_manifest(data: Any, repo_id: str | None = None) -> DecodeResult:
 
 def _print(result: DecodeResult, path: Path) -> None:
     print(f"== {path}")
+    for what, passed, why in result.assertions:
+        print(f"   assert {what}: {'ok' if passed else 'FAIL'} — {why}")
     if result.discarded:
         print("   DISCARDED: the whole manifest would be lost.")
         print(f"   {result.discard_reason}")
@@ -419,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
 
     result = decode_manifest(data, args.repo)
     _print(result, args.manifest)
-    if result.discarded or result.rejections:
+    if result.discarded or result.rejections or not result.assertions_ok:
         return 1
     return 0
 
