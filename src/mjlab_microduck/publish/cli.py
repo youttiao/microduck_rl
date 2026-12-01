@@ -4,6 +4,10 @@
     uv run publish --task Mjlab-PoliteBow-Flat-MicroDuck --wandb-run-path ent/proj/run --checkpoint 3000 \\
         --repo <user>/microduck-polite-bow --kind episodic --duration-s 4.0
 
+    # From a training run directory — no wandb, no network, what an offline training box produces
+    uv run publish --from-run-dir logs/rsl_rl/<exp>/<run> --task Mjlab-Expressive-Cmu43T01Walk-MicroDuck \\
+        --repo <user>/microduck-cmu43-walk --encoding phase --period-s 13.46
+
     # From an ONNX file you already exported
     uv run publish --onnx out.onnx --repo <user>/microduck-flamingo --kind perpetual --unwind-s 1.5
 
@@ -11,7 +15,7 @@
     uv run publish --onnx walk.onnx --repo <user>/microduck-my-walk --kind perpetual --slot walk
 
 Either way the repo gets `policy.onnx`, a schema-2 `manifest.json` and a README (plus `replay.mp4`
-when given `--video`, which the Hub's replay widget shows), the file is
+and `media/preview.mp4` when given `--video`), the file is
 checked for the 61 -> 14 shape and smoke-run before anything is uploaded, and an existing
 `policy.onnx` is not overwritten without `--force`. `--dry-run` writes the repo contents to a
 local directory and stops.
@@ -19,6 +23,7 @@ local directory and stops.
 
 from __future__ import annotations
 
+import re
 import shutil
 import sys
 import tempfile
@@ -36,10 +41,11 @@ class PublishConfig:
     # -- where it goes
     repo: str
     """Hub repo id, `<user-or-org>/microduck-<name>`. Created (private) if it does not exist."""
-    kind: Literal["episodic", "perpetual"]
-    """episodic: runs `duration_s` and comes back on its own. perpetual: holds until told."""
+    kind: Literal["episodic", "perpetual", "scripted"] = "episodic"
+    """episodic: runs `duration_s` and comes back on its own. perpetual: holds until told.
+    scripted: the daemon interrupts it (the posture-flag family)."""
 
-    # -- where the weights come from: exactly one of (--task + checkpoint) or --onnx
+    # -- where the weights come from: exactly one of (--task + checkpoint), --onnx, --from-run-dir
     task: str | None = None
     """Task id to export from, e.g. Mjlab-PoliteBow-Flat-MicroDuck. Needs a checkpoint."""
     wandb_run_path: str | None = None
@@ -50,8 +56,12 @@ class PublishConfig:
     """A local model_<N>.pt instead of wandb."""
     onnx: str | None = None
     """An already-exported ONNX. Validated, not re-exported."""
+    from_run_dir: str | None = None
+    """A training run directory (`logs/rsl_rl/<exp>/<run>`). Uses the ONNX the run already
+    exported, or re-exports the newest `model_<N>.pt` in it. No wandb, no network."""
     video: str | None = None
-    """An MP4 of the policy running (e.g. from scripts/render_policy.py). Uploaded as replay.mp4."""
+    """An MP4 of the policy running (e.g. from scripts/render_policy.py). Uploaded as
+    `media/preview.mp4` (the path `robotctl policy search` looks for first) and `replay.mp4`."""
 
     base_model: str | None = None
     """Remix: the Hub repo of the policy this one was trained from (warm start / fine-tune).
@@ -63,7 +73,7 @@ class PublishConfig:
     description: str | None = None
     """One line. Default: the task id."""
     duration_s: float | None = None
-    """episodic only: seconds it runs."""
+    """episodic only: seconds it runs. For a phase policy it is period_s * end_phase."""
     chain: bool = False
     """episodic only: a held button chains another run (roulade does, a kick does not)."""
     unwind_s: float | None = None
@@ -78,6 +88,27 @@ class PublishConfig:
     """The pose the policy expects to start from."""
     twist_help: str | None = None
     """Prose for `command.twist` when the slots mean something (flamingo: '[flag, side, 0]')."""
+
+    # -- how the robot will be driven
+    encoding: Literal["constant", "phase", "posture_flag"] = "constant"
+    """How the daemon feeds the twist. constant: a skill the owner triggers. phase: the daemon
+    drives the phase, so it can only go into the `ground_pick` slot. posture_flag: the daemon
+    flips the flag, so it can only go into the `sitstand` slot."""
+    period_s: float | None = None
+    """Phase encoding: seconds per cycle. The robot runs it at `ground_pick_period`, which is
+    read from the robot's configuration — the daemon drops this manifest's value."""
+    end_phase: float | None = None
+    """Phase encoding: where in the cycle the move hands back. The robot uses 0.7 and has no
+    config key for it; this is written for the reader and for `duration_s`."""
+    install_class: Literal["a", "b", "c", "s"] | None = None
+    """Assert which install route this policy takes (a = one-shot skill, b = gait slot,
+    c = phase slot, s = posture-flag slot). The publisher computes it; this only checks that
+    the manifest says what you think it says."""
+
+    # -- for the humans and our site (the daemon reads none of this)
+    license: str | None = None
+    """The licence the policy's weights are under, e.g. 'CMU Graphics Lab mocap - free for all
+    uses'. Written into the manifest's `eval` block, which the daemon never reads."""
 
     # -- training checkpoint (opt-in)
     share_training: bool = False
@@ -109,11 +140,126 @@ def _fail(msg: str) -> NoReturn:
     sys.exit(2)
 
 
+def _latest_checkpoint(run_dir: Path, not_after: float | None = None) -> tuple[Path, int] | None:
+    """The newest `model_<N>.pt` in a run directory, and its iteration.
+
+    `not_after` bounds the search by mtime, so the checkpoint that a given ONNX was exported
+    from can be told apart from one written after it.
+    """
+    found: list[tuple[int, Path]] = []
+    for path in run_dir.glob("model_*.pt"):
+        match = re.fullmatch(r"model_(\d+)\.pt", path.name)
+        if not match:
+            continue
+        if not_after is not None and path.stat().st_mtime > not_after + 1.0:
+            continue
+        found.append((int(match.group(1)), path))
+    if not found:
+        return None
+    iteration, path = max(found, key=lambda item: item[0])
+    return path, iteration
+
+
+def _task_id_for_run_dir(run_dir: Path) -> str | None:
+    """The task a run directory belongs to, read from the registry's experiment names.
+
+    `logs/rsl_rl/<experiment_name>/<run>/` — and every task's `experiment_name` is unique, so
+    the directory names the task. Used when `--task` was not given.
+    """
+    experiment = run_dir.parent.name
+    if not experiment:
+        return None
+    try:
+        import mjlab.tasks  # noqa: F401  (populates the registry)
+        from mjlab.tasks.registry import list_tasks, load_rl_cfg
+    except Exception:  # pragma: no cover - the registry needs the full mjlab install
+        return None
+    matches = []
+    for task_id in list_tasks():
+        try:
+            cfg = load_rl_cfg(task_id)
+        except Exception:
+            continue
+        if getattr(cfg, "experiment_name", None) == experiment:
+            matches.append(task_id)
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _resolve_from_run_dir(cfg: PublishConfig, workdir: Path) -> tuple[Path, dict]:
+    """The ONNX a training run produced, and the provenance it carries.
+
+    A training run exports its policy next to the checkpoints, so the usual case needs no
+    rebuild and no wandb: the file is already there, with the normalizer baked in. When the
+    run has no ONNX, the newest checkpoint is re-exported.
+    """
+    run_dir = Path(cfg.from_run_dir)
+    if not run_dir.is_dir():
+        _fail(f"--from-run-dir {cfg.from_run_dir}: not a directory")
+
+    task_id = cfg.task or _task_id_for_run_dir(run_dir)
+    if task_id is None:
+        _fail(
+            f"--from-run-dir {cfg.from_run_dir}: cannot tell which task this run trained "
+            "(no unique experiment_name in the registry); pass --task <id>"
+        )
+
+    training: dict = {"repo": "pollen-robotics/microduck_rl", **m.git_provenance()}
+    training["task_id"] = task_id
+    training["run"] = run_dir.name
+
+    exported = sorted(run_dir.glob("*.onnx"), key=lambda p: p.stat().st_mtime)
+    if exported:
+        onnx_path = exported[-1]
+        checkpoint = _latest_checkpoint(run_dir, not_after=onnx_path.stat().st_mtime)
+        if checkpoint is not None:
+            training["checkpoint"] = checkpoint[1]
+        return onnx_path, training
+
+    checkpoint = _latest_checkpoint(run_dir)
+    if checkpoint is None:
+        _fail(
+            f"--from-run-dir {cfg.from_run_dir}: no ONNX and no model_<N>.pt in it; "
+            "is this a training run directory?"
+        )
+    path, iteration = checkpoint
+    training["checkpoint"] = iteration
+
+    import mjlab.tasks  # noqa: F401  (populates the registry)
+    from mjlab_microduck.export import ExportConfig, run_export
+
+    out = workdir / m.POLICY_FILE
+    result = run_export(
+        task_id,
+        ExportConfig(
+            onnx_file=str(out),
+            checkpoint_file=str(path),
+            num_envs=1,
+            device=cfg.device,
+        ),
+    )
+    return result.onnx_path, training
+
+
 def _resolve_weights(cfg: PublishConfig, workdir: Path) -> tuple[Path, dict]:
     """The ONNX to publish and the provenance it carries. Exports when given a checkpoint."""
-    from_checkpoint = cfg.task is not None or cfg.checkpoint_file is not None
-    if (cfg.onnx is None) == (not from_checkpoint):
-        _fail("give exactly one source: --onnx <file>, or --task <id> with --wandb-run-path/--checkpoint-file")
+    if cfg.from_run_dir is not None:
+        # A run directory is a source on its own; `--task` may still name the task it trained.
+        if cfg.onnx is not None:
+            _fail("give exactly one source: --onnx <file> or --from-run-dir <dir>")
+        if cfg.checkpoint_file is not None or cfg.wandb_run_path is not None:
+            _fail(
+                "give exactly one source: --from-run-dir <dir>, or --task <id> with "
+                "--wandb-run-path/--checkpoint-file"
+            )
+    else:
+        from_checkpoint = cfg.task is not None or cfg.checkpoint_file is not None
+        if (cfg.onnx is None) == (not from_checkpoint):
+            _fail(
+                "give exactly one source: --onnx <file>, --from-run-dir <dir>, or --task <id> "
+                "with --wandb-run-path/--checkpoint-file"
+            )
 
     training: dict = {"repo": "pollen-robotics/microduck_rl", **m.git_provenance()}
     if cfg.onnx is not None:
@@ -122,6 +268,9 @@ def _resolve_weights(cfg: PublishConfig, workdir: Path) -> tuple[Path, dict]:
         if cfg.task:
             training["task_id"] = cfg.task
         return src, training
+
+    if cfg.from_run_dir is not None:
+        return _resolve_from_run_dir(cfg, workdir)
 
     if cfg.task is None:
         _fail("--checkpoint-file needs --task <id> to build the env it was trained in")
@@ -158,6 +307,11 @@ def _share_training(cfg: PublishConfig, onnx_path: Path, training: dict) -> str:
 
     if cfg.onnx is not None:
         _fail("--share-training needs the checkpoint: publish with --task + --wandb-run-path/--checkpoint-file, not --onnx")
+    if cfg.checkpoint_file is None and cfg.wandb_run_path is None:
+        _fail(
+            "--share-training needs --wandb-run-path or --checkpoint-file; "
+            "--from-run-dir has neither (use --checkpoint-file to name the checkpoint)"
+        )
     owner = cfg.repo.split("/", 1)[0]
     return share(
         ShareConfig(
@@ -199,6 +353,9 @@ def run(cfg: PublishConfig) -> int:
             training["bundle"] = _share_training(cfg, onnx_path, training)
 
         command_help = {"twist": cfg.twist_help} if cfg.twist_help else None
+        eval_block: dict = {}
+        if cfg.license:
+            eval_block["license"] = cfg.license
         manifest = m.build_manifest(
             name=name,
             kind=cfg.kind,
@@ -212,8 +369,22 @@ def run(cfg: PublishConfig) -> int:
             slot=cfg.slot,
             command_help=command_help,
             training=training,
+            eval=eval_block or None,
+            encoding=cfg.encoding,
+            period_s=cfg.period_s,
+            end_phase=cfg.end_phase,
         )
         m.validate_manifest(manifest)
+
+        # The install class follows from the manifest, and our site routes on it — so it is
+        # recorded here rather than re-derived by whoever reads the repo.
+        install_class = m.install_class(manifest)
+        if cfg.install_class is not None and cfg.install_class != install_class:
+            _fail(
+                f"--install-class {cfg.install_class}, but this manifest is class {install_class} "
+                f"(encoding {cfg.encoding}, kind {cfg.kind})"
+            )
+        manifest.setdefault("eval", {})["install_class"] = install_class
 
         staged = workdir / "repo"
         staged.mkdir()
@@ -222,6 +393,9 @@ def run(cfg: PublishConfig) -> int:
         (staged / "README.md").write_text(m.render_readme(manifest, cfg.repo, cfg.base_model))
         if video is not None:
             shutil.copyfile(video, staged / m.REPLAY_FILE)
+            preview = staged / m.PREVIEW_FILE
+            preview.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(video, preview)
 
         if cfg.dry_run:
             dest = Path.cwd() / f"publish-{name}"
@@ -229,6 +403,9 @@ def run(cfg: PublishConfig) -> int:
                 shutil.rmtree(dest)
             shutil.copytree(staged, dest)
             print(f"[publish] dry run: wrote {dest}/ ({', '.join(sorted(p.name for p in dest.iterdir()))})")
+            print(f"[publish] install class: {install_class}")
+            for line in m.install_commands(manifest, cfg.repo).splitlines():
+                print(f"[publish] on a robot: {line}")
             return 0
 
         from huggingface_hub import HfApi
@@ -256,8 +433,9 @@ def run(cfg: PublishConfig) -> int:
         if cfg.tag:
             api.create_tag(cfg.repo, tag=cfg.tag, tag_message=f"{name} {cfg.tag}")
             print(f"[publish] tagged {cfg.tag}")
-        first = m.install_commands(manifest, cfg.repo).splitlines()[0]
-        print(f"[publish] on a robot: {first}")
+        print(f"[publish] install class: {install_class}")
+        for line in m.install_commands(manifest, cfg.repo).splitlines():
+            print(f"[publish] on a robot: {line}")
         return 0
     except m.ManifestError as e:
         _fail(str(e))

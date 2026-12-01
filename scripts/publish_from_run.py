@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Publish a training run, with the right manifest for the way a robot will install it.
+
+    python scripts/publish_from_run.py logs/rsl_rl/<exp>/<run> --repo <user>/microduck-<name>
+
+One command for the offline training box: it reads the run directory, works out which task
+produced it and how the robot will install the result, and calls the publisher with the right
+flags. The point is that the two things a human gets wrong are checked here instead:
+
+* **the install route.** A constant-command policy is a skill (`policy add`); a phase-driven
+  one can only go into the `ground_pick` slot; a posture-flag one into `sitstand`.
+* **the phase period.** The daemon drives a phase at the ROBOT's `ground_pick_period`, not at
+  the manifest's, and it hands the policy back at 70% of the cycle. So a phase policy has to
+  have been trained with a period that makes its motion finish by then — which is
+  `T / 0.7`, not `T`. The run directory records the period it was trained with
+  (`params/env.yaml`), so this can be checked rather than assumed.
+
+    python scripts/phase_recipe.py --task Mjlab-Expressive-Cmu43T01Walk-MicroDuck
+    python scripts/publish_from_run.py <run dir> --repo <user>/microduck-cmu43-walk --dry-run
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_script(name: str):
+    """A sibling script in scripts/, which is not a package."""
+    path = Path(__file__).resolve().parent / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+phase_recipe = _load_script("phase_recipe")
+
+
+# -- what the run directory says ----------------------------------------------------------------
+
+
+def _yaml_block(text: str, header: str) -> list[str]:
+    """The lines under `header:` in a YAML dump, up to the next key at the same indent."""
+    lines = text.splitlines()
+    out: list[str] = []
+    inside = False
+    indent = 0
+    for line in lines:
+        stripped = line.strip()
+        if not inside:
+            if stripped == header:
+                inside = True
+                indent = len(line) - len(line.lstrip())
+            continue
+        if stripped and (len(line) - len(line.lstrip())) <= indent:
+            break
+        out.append(line)
+    return out
+
+
+def trained_period(run_dir: Path) -> float | None:
+    """The phase period the run was trained with, read out of `params/env.yaml`."""
+    env_yaml = run_dir / "params" / "env.yaml"
+    if not env_yaml.is_file():
+        return None
+    twist = _yaml_block(env_yaml.read_text(encoding="utf-8"), "twist:")
+    for line in twist:
+        match = re.match(r"\s*period:\s*([0-9.eE+-]+)\s*$", line)
+        if match:
+            return float(match.group(1))
+    return None
+
+
+def trained_episode_length(run_dir: Path) -> float | None:
+    env_yaml = run_dir / "params" / "env.yaml"
+    if not env_yaml.is_file():
+        return None
+    for line in env_yaml.read_text(encoding="utf-8").splitlines():
+        match = re.match(r"^episode_length_s:\s*([0-9.eE+-]+)\s*$", line)
+        if match:
+            return float(match.group(1))
+    return None
+
+
+# -- how the robot will install it ----------------------------------------------------------------
+
+
+def classify_task(task_id: str) -> tuple[str, dict]:
+    """(install class, the facts the manifest needs) for a task, read from its env config."""
+    import mjlab.tasks  # noqa: F401  (populates the registry)
+    from mjlab.tasks.registry import load_env_cfg
+
+    env_cfg = load_env_cfg(task_id)
+    commands = getattr(env_cfg, "commands", {}) or {}
+    twist = commands.get("twist")
+    facts: dict = {"episode_length_s": getattr(env_cfg, "episode_length_s", None)}
+
+    if twist is not None and getattr(twist, "period", None) is not None:
+        facts["period"] = float(twist.period)
+        return "c", facts
+    class_name = getattr(getattr(twist, "class_type", None), "__name__", "")
+    if "SitStand" in class_name:
+        return "s", facts
+    ranges = getattr(twist, "ranges", None) if twist is not None else None
+    if ranges is not None:
+        def span(axis: str) -> float:
+            r = getattr(ranges, axis, None)
+            if r is None:
+                return 0.0
+            lo, hi = (r.x, r.y) if hasattr(r, "x") else (r[0], r[1])
+            return abs(float(hi) - float(lo))
+
+        if max(span("lin_vel_x"), span("lin_vel_y")) > 0.2:
+            return "b", facts
+    return "a", facts
+
+
+# -- the run ------------------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("run_dir", type=Path, help="the training run directory")
+    parser.add_argument("--repo", required=True, help="Hub repo id, e.g. youttiao/microduck-cmu43-walk")
+    parser.add_argument("--task", default=None, help="task id (read from the run directory if omitted)")
+    parser.add_argument("--name", default=None, help="the name a client asks for")
+    parser.add_argument("--description", default=None, help="one line")
+    parser.add_argument("--license", default=None, help="the licence the weights are under")
+    parser.add_argument("--slot", default=None, help="for a gait: walk, stand, ...")
+    parser.add_argument("--duration-s", type=float, default=None, help="how long a one-shot runs")
+    parser.add_argument("--period-s", type=float, default=None, help="override the phase period")
+    parser.add_argument("--video", default=None, help="an MP4 of the policy running")
+    parser.add_argument("--dry-run", action="store_true", help="write the repo locally and stop")
+    parser.add_argument("--no-private", action="store_true", help="make the Hub repo public")
+    args = parser.parse_args(argv)
+
+    run_dir: Path = args.run_dir
+    if not run_dir.is_dir():
+        print(f"error: {run_dir} is not a directory", file=sys.stderr)
+        return 2
+
+    from mjlab_microduck.publish.cli import PublishConfig, _task_id_for_run_dir
+    from mjlab_microduck.publish.cli import run as publish_run
+
+    task_id = args.task or _task_id_for_run_dir(run_dir)
+    if task_id is None:
+        print(
+            f"error: cannot tell which task produced {run_dir}; pass --task <id>",
+            file=sys.stderr,
+        )
+        return 2
+    print(f"[publish-from-run] task: {task_id}")
+
+    install_class, facts = classify_task(task_id)
+    print(f"[publish-from-run] install class: {install_class}")
+
+    config = PublishConfig(
+        repo=args.repo,
+        name=args.name,
+        description=args.description or task_id,
+        task=task_id,
+        from_run_dir=str(run_dir),
+        license=args.license,
+        video=args.video,
+        dry_run=args.dry_run,
+        private=not args.no_private,
+    )
+
+    if install_class == "c":
+        recipe = phase_recipe.recipe_for_task(task_id)
+        if recipe is None:
+            print(f"error: no motion found for {task_id}", file=sys.stderr)
+            return 2
+        period = args.period_s if args.period_s is not None else recipe.period_s
+        config = dataclasses.replace(config, encoding="phase", period_s=period)
+        trained = trained_period(run_dir)
+        print(f"[publish-from-run] the move lasts {recipe.motion_duration_s:.3f} s; the daemon "
+              f"hands back at 0.7, so the period has to be {recipe.period_s:.6f} s")
+        if trained is None:
+            print("[publish-from-run] could not read the period this run was trained with "
+                  "(params/env.yaml); check it yourself")
+        elif abs(trained - period) > 1e-3:
+            print(
+                f"[publish-from-run] WARNING: this run was trained with a period of {trained:g} s, "
+                f"not {period:g} s. The daemon will drive it at {period:g} s and cut it at 70% of "
+                "the cycle, so the move will be truncated. Retrain the task with the motion's "
+                f"period set to {recipe.period_s:.6f} (see scripts/phase_recipe.py) before "
+                "publishing it.",
+                file=sys.stderr,
+            )
+        if recipe.needs_new_settle_from:
+            print(
+                f"[publish-from-run] WARNING: the motion's settle_from is {recipe.settle_from:g}; "
+                f"the legs have to be home by 0.70, so set settle_from={phase_recipe.SETTLE_FROM} "
+                f"and settle_ramp={phase_recipe.SETTLE_RAMP} and retrain.",
+                file=sys.stderr,
+            )
+    elif install_class == "b":
+        slot = args.slot or ("stand" if "VelStand" in task_id else "walk")
+        config = dataclasses.replace(config, kind="perpetual", slot=slot)
+        print(f"[publish-from-run] a gait: it goes into the `{slot}` slot and is driven by the "
+              "live twist")
+    elif install_class == "s":
+        config = dataclasses.replace(config, kind="scripted", encoding="posture_flag")
+        print("[publish-from-run] a posture-flag policy: it goes into the `sitstand` slot")
+    else:
+        duration = args.duration_s or trained_episode_length(run_dir) or facts.get("episode_length_s")
+        if duration is None:
+            print("error: cannot work out how long this policy runs; pass --duration-s", file=sys.stderr)
+            return 2
+        config = dataclasses.replace(config, kind="episodic", duration_s=float(duration))
+        print(f"[publish-from-run] a one-shot skill: it runs for {duration:g} s")
+
+    return publish_run(config)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

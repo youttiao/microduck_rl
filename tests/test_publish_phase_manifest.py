@@ -1,0 +1,357 @@
+"""The publish pipeline for the policies a community robot can actually install.
+
+Two families here, and the daemon treats them differently:
+
+* a **constant-command** policy is a skill the owner triggers — `robotctl policy add`;
+* a **phase-driven** policy is one the daemon drives itself, so it can only go into the
+  `ground_pick` slot, at a period the ROBOT holds rather than the manifest.
+
+Upstream's own publisher only builds the first family. These tests pin the second one, the
+recipe that makes it playable to the end, and the paths the publisher writes.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import onnx
+import pytest
+from onnx import TensorProto, helper, numpy_helper
+
+from mjlab_microduck.publish import manifest as m
+
+_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _tiny_policy(path: Path, obs_len: int = m.OBS_LEN, action_len: int = m.ACTION_LEN) -> Path:
+    """A one-layer 'policy' with the daemon's shape, so the ONNX checks run without torch."""
+    rng = np.random.default_rng(0)
+    w = numpy_helper.from_array(rng.normal(0, 0.1, (obs_len, action_len)).astype(np.float32), "W")
+    node = helper.make_node("MatMul", ["obs", "W"], ["actions"])
+    graph = helper.make_graph(
+        [node], "policy",
+        [helper.make_tensor_value_info("obs", TensorProto.FLOAT, [1, obs_len])],
+        [helper.make_tensor_value_info("actions", TensorProto.FLOAT, [1, action_len])],
+        initializer=[w],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 8
+    onnx.save(model, str(path))
+    return path
+
+
+# -- the phase family -------------------------------------------------------------------------
+
+
+def test_a_phase_manifest_is_the_ground_pick_shape():
+    built = m.build_phase_manifest(
+        name="cmu43-walk", description="Walks.", period_s=13.457142857142858,
+    )
+    m.validate_manifest(built)
+    assert built["kind"] == "episodic"
+    assert built["slot"] == "ground_pick"
+    assert built["command"]["encoding"] == "phase"
+    assert built["command"]["period_s"] == pytest.approx(13.457142857142858)
+    assert built["command"]["end_phase"] == 0.7
+    assert built["command"]["idle"] == [0.0, 0.0, 0.0]
+    # The daemon hands back at end_phase, so that is how long the policy gets.
+    assert built["duration_s"] == pytest.approx(9.42)
+    assert built["duration_s"] == pytest.approx(built["command"]["period_s"] * 0.7)
+
+
+def test_the_end_phase_default_is_the_daemons_own_number():
+    """`robotd-params`' DEFAULT_GROUND_PICK_END_PHASE, which upstream's infer_policy.py
+    mirrors with `if new_phase >= 0.7`. There is no config key for it."""
+    assert m.PHASE_END_PHASE == 0.7
+    built = m.build_phase_manifest(name="p", description="d", period_s=4.0)
+    assert built["command"]["end_phase"] == 0.7
+    assert built["duration_s"] == pytest.approx(2.8)
+
+
+def test_the_official_sets_own_phase_entry_is_what_we_write():
+    """`alpha_ground_pick`: period_s 4.0, end_phase 0.7, duration_s 2.8 — a 2.8 s move
+    inside a 4 s phase. The recipe reproduces it exactly."""
+    official = {
+        "file": "alpha_ground_pick.onnx", "name": "ground_pick", "kind": "episodic",
+        "duration_s": 2.8,
+        "command": {"encoding": "phase", "slots": "twist.vx,twist.vy", "period_s": 4.0, "end_phase": 0.7},
+    }
+    m.validate_manifest(official)
+    ours = m.build_phase_manifest(name="ground_pick", description="d", period_s=4.0)
+    assert ours["duration_s"] == official["duration_s"]
+    assert ours["command"]["period_s"] == official["command"]["period_s"]
+    assert ours["command"]["end_phase"] == official["command"]["end_phase"]
+
+
+@pytest.mark.parametrize(
+    "kwargs, why",
+    [
+        (dict(period_s=0.0), "period_s"),
+        (dict(period_s=-1.0), "period_s"),
+        (dict(period_s=4.0, end_phase=0.0), "end_phase"),
+        (dict(period_s=4.0, end_phase=1.0), "end_phase"),
+        (dict(period_s=4.0, end_phase=1.5), "end_phase"),
+        (dict(period_s=4.0, slot="walk"), "ground_pick"),
+        (dict(period_s=4.0, chain=True), "chain"),
+        (dict(period_s=4.0, unwind_s=1.0), "unwind_s"),
+    ],
+)
+def test_the_phase_builder_refuses_what_the_daemon_cannot_drive(kwargs, why):
+    with pytest.raises(m.ManifestError, match=why):
+        m.build_manifest(name="x", kind="episodic", description="d", encoding="phase", **kwargs)
+
+
+def test_a_phase_policy_must_be_episodic():
+    with pytest.raises(m.ManifestError, match="episodic"):
+        m.build_manifest(name="x", kind="perpetual", description="d", encoding="phase", period_s=4.0)
+
+
+def test_a_duration_that_contradicts_the_period_is_refused():
+    with pytest.raises(m.ManifestError, match="duration_s"):
+        m.build_manifest(
+            name="x", kind="episodic", description="d", encoding="phase",
+            period_s=4.0, end_phase=0.7, duration_s=3.0,
+        )
+
+
+def test_validate_manifest_checks_the_phase_invariants_too():
+    good = m.build_phase_manifest(name="p", description="d", period_s=4.0)
+    m.validate_manifest(good)
+    bad = json.loads(json.dumps(good))
+    bad["command"]["period_s"] = 0.0
+    with pytest.raises(m.ManifestError, match="period_s"):
+        m.validate_manifest(bad)
+    bad = json.loads(json.dumps(good))
+    bad["command"]["end_phase"] = 1.4
+    with pytest.raises(m.ManifestError, match="end_phase"):
+        m.validate_manifest(bad)
+    bad = json.loads(json.dumps(good))
+    bad["duration_s"] = 3.0
+    with pytest.raises(m.ManifestError, match="duration_s"):
+        m.validate_manifest(bad)
+
+
+# -- the constant family did not move ----------------------------------------------------------
+
+
+def test_the_constant_family_is_byte_identical_to_what_it_was():
+    """The upstream publisher only builds constant-command policies, and its tests pin the
+    bytes. Adding the phase family must not have changed one of them."""
+    built = m.build_manifest(
+        name="polite-bow", kind="episodic", description="Bows.", duration_s=4.0,
+        training={"task_id": "Mjlab-PoliteBow-Flat-MicroDuck", "commit": "abc"},
+    )
+    assert built == {
+        "schema_version": 2,
+        "model_api": 1,
+        "obs_len": 61,
+        "action_len": 14,
+        "robot": {"model": "microduck", "hw_rev": 1, "servos": "xl330", "control_hz": 50},
+        "name": "polite-bow",
+        "kind": "episodic",
+        "entry_pose": "standing",
+        "description": "Bows.",
+        "command": {
+            "encoding": "constant",
+            "idle": [0.0, 0.0, 0.0],
+            "twist": "unused (zeros)",
+            "head": "unused (zeros)",
+            "body": "unused (zeros)",
+        },
+        "duration_s": 4.0,
+        "chain": False,
+        "training": {"task_id": "Mjlab-PoliteBow-Flat-MicroDuck", "commit": "abc"},
+    }
+
+
+def test_a_perpetual_policy_still_has_no_length_of_its_own():
+    gait = m.build_manifest(name="my-walk", kind="perpetual", description="Walks.", slot="walk")
+    assert gait["duration_s"] is None and "unwind_s" not in gait
+
+
+# -- which route a policy takes ------------------------------------------------------------------
+
+
+def test_the_install_class_follows_the_command_channel():
+    skill = m.build_manifest(name="s", kind="episodic", description="d", duration_s=1.0)
+    gait = m.build_manifest(name="g", kind="perpetual", description="d", slot="walk")
+    hold = m.build_manifest(name="h", kind="perpetual", description="d", unwind_s=1.5)
+    phase = m.build_phase_manifest(name="p", description="d", period_s=4.0)
+    posture = m.build_manifest(
+        name="f", kind="scripted", description="d", encoding="posture_flag",
+    )
+    assert m.install_class(skill) == "a"
+    assert m.install_class(gait) == "b"
+    assert m.install_class(hold) == "a"
+    assert m.install_class(phase) == "c"
+    assert m.install_class(posture) == "s"
+
+
+def test_a_phase_policy_is_loaded_into_a_slot_not_added_as_a_skill():
+    """`robotctl policy add` refuses a phase policy by name — the daemon guards on the
+    encoding, so the only route is the slot the daemon drives the phase in."""
+    phase = m.build_phase_manifest(name="cmu43-walk", description="d", period_s=13.457142857)
+    commands = m.install_commands(phase, "u/microduck-cmu43-walk")
+    assert "policy add" not in commands
+    assert "sudo robotctl policy load ground_pick u/microduck-cmu43-walk" in commands
+    # The period is the robot's, so the reader is told to configure it.
+    assert "ground_pick_period = 13.457143" in commands
+    assert "allow_community = true" in commands
+
+
+def test_a_posture_flag_policy_goes_to_the_sitstand_slot():
+    posture = m.build_manifest(
+        name="sitstand", kind="scripted", description="d", encoding="posture_flag",
+    )
+    assert m.install_commands(posture, "u/microduck-sitstand") == (
+        "sudo robotctl policy load sitstand u/microduck-sitstand"
+    )
+
+
+def test_the_constant_install_commands_are_unchanged():
+    skill = m.build_manifest(name="bow", kind="episodic", description="d", duration_s=4.0)
+    assert m.install_commands(skill, "u/microduck-bow") == (
+        "sudo robotctl policy add bow u/microduck-bow\nrobotctl robot do bow"
+    )
+    gait = m.build_manifest(name="walk", kind="perpetual", description="d", slot="walk")
+    assert m.install_commands(gait, "u/microduck-walk") == (
+        "sudo robotctl policy load walk u/microduck-walk"
+    )
+
+
+def test_the_readme_says_the_period_is_not_the_manifests_to_decide():
+    phase = m.build_phase_manifest(name="cmu43-walk", description="d", period_s=13.457142857)
+    readme = m.render_readme(phase, "u/microduck-cmu43-walk")
+    assert "ground_pick_period" in readme
+    assert "read by nobody" in readme
+
+
+# -- the preview clip ---------------------------------------------------------------------------
+
+
+def test_the_preview_lands_where_the_robots_search_looks_first():
+    """`updater/src/policy.rs`'s `preview_in`: `media/preview.mp4`, then `preview.mp4`, then
+    any `preview*` video, then any video, then any gif. `replay.mp4` is the Hub's replay
+    widget's name, not the robot's first choice."""
+    assert m.PREVIEW_FILE == "media/preview.mp4"
+    assert m.REPLAY_FILE == "replay.mp4"
+
+
+# -- publishing a training run directory ---------------------------------------------------------
+
+
+def _run_dir(tmp_path: Path, onnx_name: str = "run.onnx", checkpoints: tuple[int, ...] = (0, 4)) -> Path:
+    """A training run directory, the way mjlab leaves one."""
+    run = tmp_path / "logs" / "rsl_rl" / "expressive_cmu43t01walk" / "2026-12-01_14-23-16_run"
+    run.mkdir(parents=True)
+    _tiny_policy(run / onnx_name)
+    for iteration in checkpoints:
+        (run / f"model_{iteration}.pt").write_bytes(b"not a real checkpoint")
+    return run
+
+
+def test_a_run_directory_is_published_without_wandb(tmp_path, monkeypatch):
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert run(PublishConfig(
+        repo="u/microduck-cmu43-walk",
+        kind="episodic",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457142857142858,
+        license="CMU Graphics Lab mocap - free for all uses",
+        dry_run=True,
+    )) == 0
+
+    written = json.loads((tmp_path / "publish-cmu43-walk" / "manifest.json").read_text())
+    assert written["command"]["encoding"] == "phase"
+    assert written["command"]["period_s"] == pytest.approx(13.457142857142858)
+    assert written["duration_s"] == pytest.approx(9.42)
+    assert written["slot"] == "ground_pick"
+    # The class is recorded so our site does not have to re-derive it.
+    assert written["eval"]["install_class"] == "c"
+    assert written["eval"]["license"] == "CMU Graphics Lab mocap - free for all uses"
+    # The provenance comes from the run directory, not from wandb.
+    assert written["training"]["run"] == "2026-12-01_14-23-16_run"
+    assert written["training"]["checkpoint"] == 4
+    assert (tmp_path / "publish-cmu43-walk" / "policy.onnx").is_file()
+    assert (tmp_path / "publish-cmu43-walk" / "README.md").is_file()
+
+
+def test_the_publisher_refuses_an_install_class_that_contradicts_the_manifest(tmp_path, monkeypatch):
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exit_info:
+        run(PublishConfig(
+            repo="u/microduck-cmu43-walk",
+            kind="episodic",
+            from_run_dir=str(run_dir),
+            encoding="phase",
+            period_s=13.457142857142858,
+            install_class="a",
+            dry_run=True,
+        ))
+    assert exit_info.value.code == 2
+
+
+def test_the_publisher_writes_the_preview_at_both_paths(tmp_path, monkeypatch):
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    clip = tmp_path / "rollout.mp4"
+    clip.write_bytes(b"not a real mp4")
+    monkeypatch.chdir(tmp_path)
+    assert run(PublishConfig(
+        repo="u/microduck-cmu43-walk",
+        kind="episodic",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457142857142858,
+        video=str(clip),
+        dry_run=True,
+    )) == 0
+    staged = tmp_path / "publish-cmu43-walk"
+    assert (staged / "media" / "preview.mp4").is_file()
+    assert (staged / "replay.mp4").is_file()
+
+
+def test_a_run_directory_and_a_task_are_one_source_not_two(tmp_path, monkeypatch):
+    """`--task` names the task the run trained; it is not a second source of weights."""
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert run(PublishConfig(
+        repo="u/microduck-cmu43-walk",
+        kind="episodic",
+        task="Mjlab-Expressive-Cmu43T01Walk-MicroDuck",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457142857142858,
+        dry_run=True,
+    )) == 0
+    written = json.loads((tmp_path / "publish-cmu43-walk" / "manifest.json").read_text())
+    assert written["training"]["task_id"] == "Mjlab-Expressive-Cmu43T01Walk-MicroDuck"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(onnx="out.onnx", from_run_dir="run"),
+        dict(onnx="out.onnx", task="Mjlab-StandUp-Flat-MicroDuck"),
+        dict(from_run_dir="run", checkpoint_file="model_4.pt"),
+    ],
+)
+def test_two_sources_are_refused(kwargs):
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    with pytest.raises(SystemExit) as exit_info:
+        run(PublishConfig(repo="u/microduck-x", kind="episodic", **kwargs))
+    assert exit_info.value.code == 2
+

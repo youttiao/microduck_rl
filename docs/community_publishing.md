@@ -1,0 +1,200 @@
+# 把训好的策略变成真机认的仓库
+
+> `uv run publish` 上游已经能做大部分事。这一页写的是它**原来做不了的那部分**：
+> 从一台离线训练的机器上，把一个 run 目录变成真机肯装的仓库 —— 包括相位类策略。
+
+---
+
+## 一、真机有四条解码路径，不是两条
+
+`updater/src/policy.rs`（社区仓库）和 `robotd-params/src/lib.rs`（官方集合）是**两套解析器**，
+而且社区那套**把大部分字段丢掉**。所以策略分四类，装法完全不同：
+
+| 类 | manifest 形态 | 安装命令 | 摩擦 |
+|---|---|---|---|
+| **A** 一次性技巧 | `kind: episodic` + `duration_s` + `command.encoding: constant` | `sudo robotctl policy add <name> <repo>`<br>`robotctl robot do <name>` | 零 |
+| **B** 步态 | `kind: perpetual` + `slot: walk\|stand`（仅显示） | `sudo robotctl policy load walk <repo>` | 零 |
+| **C** 相位把戏 | `kind: episodic` + `command.encoding: phase` | `sudo robotctl configure`（设周期）<br>`sudo robotctl policy load ground_pick <repo>` | 中 |
+| **S** 官方槽位 | `kind: scripted` + `command.encoding: posture_flag` | `sudo robotctl policy load sitstand <repo>` | 只能占官方槽 |
+
+**B 类拿到的是调用方的实时 twist**（手柄/App），不是零 —— 所以"给鸭子换一副新腿"是零摩擦的。
+
+**C 类的三条硬约束：**
+
+1. `policy add` 明确拒收相位策略（`robotctl/src/main.rs::skill_encoding_refusal`）：
+   > "{name} is driven by a phase the daemon generates, so it cannot be a one-shot skill —
+   > it is a ground pick: `robotctl policy load ground_pick <source>` puts it in that slot"
+
+2. **`ground_pick` 是唯一驱动相位的槽位**，而且 `policy load` **不检查 encoding** ——
+   装错槽位，机器人会"看着对其实错"地乱动。这比拒装更糟。
+
+3. **社区 manifest 的 `period_s` / `end_phase` 被解析后丢弃**，从不进入 robotd。真机用的是：
+
+   ```rust
+   ground_pick_period: self.ground_pick_period      // robotd.toml [policy]
+       .or(pick.map(|t| t.period_s))                // 官方集合 manifest
+       .unwrap_or(mode == Walk ? 4.0 : 3.0),
+   ground_pick_end_phase: pick.map(|t| t.end_phase)
+       .unwrap_or(DEFAULT_GROUND_PICK_END_PHASE),    // 0.7，且没有对应的 config 键
+   ```
+
+---
+
+## 二、相位配方：动作要占相位的 70%
+
+**相位窗口恒为 `[0, 0.7)`。** 三处独立印证：
+
+- `robotd-params` 的 `DEFAULT_GROUND_PICK_END_PHASE = 0.7`
+- 上游自己的彩排脚本 `scripts/infer_policy.py`：`if new_phase >= 0.7: exit`
+- 官方集合：`alpha_ground_pick` 的 `period_s 4.0` × `end_phase 0.7` = `duration_s 2.8`
+  —— 一个 2.8 秒的动作放在 4 秒的相位里，正好 70%
+
+参考是按 `phi * motion.period / dt` 采样的，所以**动作 CSV 的时长 T 在相位 `T / period` 处结束**。
+要让动作刚好在 daemon 交还控制权的那一刻播完：
+
+```
+period             = T / 0.7          ← 训练 env 的 `motion.period`
+ground_pick_period = T / 0.7          ← 用户写进 robotd.toml 的那个
+duration_s         = T                ← manifest 里写的（= 0.7 × period）
+end_phase          = 0.7              ← daemon 无论如何都用这个
+settle_from        ≈ 0.68             ← 腿要在 0.70 前回到 HOME，不能是 0.982
+```
+
+`scripts/phase_recipe.py` 就是这个配方：
+
+```bash
+uv run python scripts/phase_recipe.py --task Mjlab-Expressive-Cmu43T01Walk-MicroDuck
+uv run python scripts/phase_recipe.py --all      # TASKS.json 里的每一个 C 类任务
+```
+
+它会打印新周期、`robotd.toml` 该加什么、manifest 字段、以及 `settle_from` 要不要往下调。
+
+> ⚠️ **现在我们的 CMU 动作是 T 占 100% 相位**（`StepMotion("Cmu43T01Walk", 9.42, ...)`，
+> CSV 实测 472 行 / 9.42 s）。**必须先把 `motion.period` 改成 `T / 0.7` 再训**，
+> 否则动作会被从中间掐断。
+>
+> 上游自己也踩过同一个坑，`microduck_ground_pick_env_cfg.py:105` 留着一句：
+> "RISE_END=0.80 > coupure φ=0.7 du script infer_policy : la remontée n'est
+> complète que si le slot joue jusqu'à φ~1.0" —— 连官方 ground pick 的 rise-back 都没播完。
+
+---
+
+## 三、发布一个 run 目录（不需要 wandb）
+
+离线训练的机器上，一个 run 目录长这样：
+
+```
+logs/rsl_rl/<experiment>/<timestamp>_<run>/
+├── <timestamp>_<run>.onnx        ← 训练时自动导出的（归一化已经烤进去了）
+├── model_N.pt
+├── events.out.tfevents.*
+├── params/{agent,env}.yaml       ← env.yaml 里有 commands.twist.period
+└── git/microduck_rl.diff
+```
+
+一条命令：
+
+```bash
+uv run python scripts/publish_from_run.py logs/rsl_rl/<exp>/<run> \
+    --repo <user>/microduck-<name> --license "CMU Graphics Lab mocap — free for all uses"
+```
+
+它会自己判断这个任务属于哪一类、算出该用哪个周期，**并且检查这个 run 是不是用错周期训的**
+（run 目录的 `params/env.yaml` 记着训练时的周期）：
+
+```
+[publish-from-run] WARNING: this run was trained with a period of 9.42 s, not 13.4571 s.
+The daemon will drive it at 13.4571 s and cut it at 70% of the cycle, so the move will be
+truncated. Retrain the task with the motion's period set to 13.457143
+(see scripts/phase_recipe.py) before publishing it.
+```
+
+或者直接用 publisher（`--from-run-dir` 是它的入口）：
+
+```bash
+uv run publish --from-run-dir logs/rsl_rl/<exp>/<run> \
+    --repo <user>/microduck-cmu43-walk --encoding phase --period-s 13.457143 \
+    --license "CMU Graphics Lab mocap — free for all uses" --dry-run
+```
+
+`--task` 可以一起给（用来写溯源），它不算第二个来源。
+
+---
+
+## 四、上架之前先让真机"读"一遍
+
+真机读 manifest 的方式和我们的直觉不一样，而且**有一种失败是静默的**：
+
+```rust
+let manifest: PolicyManifest = match http::get_bytes(&client, &manifest_url, None).await {
+    Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+    Err(_) => PolicyManifest::default(),
+};
+```
+
+**任何一处类型不对，`from_slice` 就失败，`unwrap_or_default()` 交回一个空 manifest ——
+策略照跑不误，字段全丢，而且那个位置没有日志。** 最容易踩的是 `command.idle`：
+类型是 `Option<[f64; 3]>`，写成两个数就会触发。
+
+`scripts/daemon_decode_sim.py` 把真机这套逻辑搬到了本机：
+
+```bash
+uv run python scripts/daemon_decode_sim.py publish-<name>/manifest.json --repo <user>/microduck-<name>
+```
+
+它会报：
+
+- manifest 会不会被**整份丢弃**（类型检查，照抄 serde 的规则）
+- 真机会不会**拒收**（就那四条：`obs_len != 61`、`action_len != 14`、
+  `model_api > daemon 的`、`robot.model != "microduck"`）
+- `policy add` 会不会**拒收**（encoding 非 constant）
+- 这个策略落在**哪一类**，以及对应的 `robotctl` 命令
+- 哪些字段真机**根本不看**（`slot` / `training` / `eval` / `media` / `command.slots` …）
+
+退出码非零 = 会被拒收或会被静默弄坏。
+
+---
+
+## 五、写 manifest 时的几个静默坑
+
+| 坑 | 后果 |
+|---|---|
+| `command.idle` 不是**恰好 3 个数** | **整份 manifest 静默作废**，策略照跑、字段全丢、该处无日志 |
+| `entry_pose` 写了 `standing, from the seat` 这种句子 | **静默当成 standing**（只认 `standing` / `seated`，`sitting` 是别名） |
+| `slot` 写了别的 | 真机不看这个字段 —— 槽位是 `policy load <slot>` 的参数 |
+| `command.slots` 写了别的 | 真机不看 —— 相位**硬编码**在 twist 的第 0、1 槽 |
+| `duration_s` 写成字符串 | 整份 manifest 静默作废 |
+| `duration_s: null` | **没问题** —— `Option<f64>` 收 null（官方社区示例里就是这样的） |
+
+真机会拒收的**只有那四条**硬检查。其余的都不拒 —— 所以**"没报错"不等于"装得上"**。
+
+---
+
+## 六、预览视频写两个位置
+
+真机按**路径约定**找预览视频，顺序是：
+
+```
+media/preview.mp4  →  preview.mp4  →  任何 preview* 开头的视频  →  任何视频  →  任何 gif
+```
+
+上游的 publisher 只写 `replay.mp4`（那是 Hub replay widget 的名字），会落到第 4 条规则上。
+所以现在**两个都写**：`media/preview.mp4` 给 `robotctl policy search`，`replay.mp4` 给 Hub。
+
+---
+
+## 七、目录里放的东西
+
+一个策略 = 一个 HF 仓库：
+
+```
+<user>/microduck-<name>/
+├── policy.onnx            # 恰好一个，名字固定
+├── manifest.json          # schema 2
+├── media/preview.mp4      # 给真机的搜索
+├── replay.mp4             # 给 Hub 的 replay widget
+└── README.md              # 自动生成，不会过期
+```
+
+manifest 里 `eval` 块记的 `license` 和 `install_class` **daemon 一个都不读** —— 它们是给人看的，
+也是给我们的网站用的（省得网站再推一遍哪一类该怎么装）。

@@ -34,13 +34,41 @@ POLICY_FILE = "policy.onnx"
 # this name, so it is shown there and neither the manifest nor the README points at it.
 REPLAY_FILE = "replay.mp4"
 
+# The same clip at the path the ROBOT looks for first. `robotctl policy search` resolves a
+# preview by path convention — `media/preview.mp4`, then `preview.mp4`, then any `preview*`
+# video, then any video, then any gif — so a repo whose only clip is `replay.mp4` still gets
+# one, but it is found by the weakest rule. Write both: `media/preview.mp4` for the robot's
+# search, `replay.mp4` for the Hub's replay widget.
+PREVIEW_FILE = "media/preview.mp4"
+
 Kind = Literal["episodic", "perpetual"]
 KINDS: tuple[str, ...] = ("episodic", "perpetual")
+
+# How the daemon is meant to feed the twist. `constant` (absent) is a skill the owner triggers;
+# `phase` is a ground pick the daemon drives through a phase; `posture_flag` is a sit↔stand.
+ENCODINGS: tuple[str, ...] = ("constant", "phase", "posture_flag")
+
+# Where in the cycle a phase-driven move hands back. The daemon has one number for this and no
+# config key for it: `robotd-params`' `DEFAULT_GROUND_PICK_END_PHASE`, which upstream's own
+# rehearsal script (`scripts/infer_policy.py`) mirrors with `if new_phase >= 0.7`.
+PHASE_END_PHASE = 0.7
+
+# The twist slots a phase rides on. The daemon hard-codes them (it writes `[cos, sin, 0]` into
+# twist indices 0 and 1); `command.slots` is documentation, parsed by neither decoder.
+PHASE_SLOTS = "twist.vx,twist.vy"
+
+# The one slot the daemon drives a phase in. `policy load` checks no encoding, so loading a
+# phase policy anywhere else runs it on a command it was never trained on.
+PHASE_SLOT = "ground_pick"
 
 ZERO_TWIST: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 # The daemon's policy slots, for a gait's `slot` hint (display-only: `robotctl policy load <slot>`).
 SLOTS: tuple[str, ...] = ("walk", "stand", "sitstand", "ground_pick", "kick_left", "kick_right", "roulade")
+
+# The install classes our site routes on. Which one a policy lands in follows from its command
+# channel, and it decides the install instructions the reader gets.
+INSTALL_CLASSES: tuple[str, ...] = ("a", "b", "c", "s")
 
 
 class ManifestError(ValueError):
@@ -105,56 +133,150 @@ def build_manifest(
     command_help: dict[str, Any] | None = None,
     training: dict[str, Any] | None = None,
     eval: dict[str, Any] | None = None,
+    encoding: str = "constant",
+    period_s: float | None = None,
+    end_phase: float | None = None,
 ) -> dict[str, Any]:
     """A single-policy manifest the daemon loads without surprises.
 
-    Only the constant-command family is publishable from here — a skill's network is fed a fixed
-    twist. Phase and posture-flag encodings are the official set's own arms and are not something
-    a community policy can be.
+    The constant-command family is a skill the owner triggers: the network is fed a fixed
+    twist. A phase-driven policy is a ground pick the daemon drives itself, so it cannot be a
+    one-shot skill — it goes into the ``ground_pick`` slot, and the period it is driven at
+    comes from the robot's own configuration rather than from this manifest (the community
+    decoder parses ``period_s`` and then drops it). A posture-flag policy is a sit↔stand and
+    goes into the ``sitstand`` slot.
+
+    The bytes written for ``encoding="constant"`` are unchanged from before this argument
+    existed; that path is the one the upstream tests pin.
     """
-    if kind not in KINDS:
-        raise ManifestError(f"kind must be one of {KINDS}, not {kind!r}")
+    if encoding not in ENCODINGS:
+        raise ManifestError(f"command.encoding must be one of {ENCODINGS}, not {encoding!r}")
     if not name or "/" in name or name != name.strip():
         raise ManifestError(f"name must be a bare word a client can ask for, not {name!r}")
-    if kind == "episodic":
-        if duration_s is None or duration_s <= 0:
+
+    if encoding == "constant":
+        if kind not in KINDS:
+            raise ManifestError(f"kind must be one of {KINDS}, not {kind!r}")
+        if kind == "episodic":
+            if duration_s is None or duration_s <= 0:
+                raise ManifestError(
+                    "an episodic policy ends itself: say how long it runs with duration_s > 0"
+                )
+            if unwind_s:
+                raise ManifestError(
+                    "an episodic policy is already back when duration_s is up; unwind_s is for perpetual"
+                )
+        else:
+            # Two things are perpetual: a gait, which lives in a slot (`policy load walk <repo>`) and
+            # needs nothing here, and a held pose like the flamingo, which the owner runs as a
+            # one-shot with `policy add --hold` and which then needs `unwind_s` so the robot is not
+            # let go of on one foot. `unwind_s` is what says which.
+            if duration_s is not None:
+                raise ManifestError(
+                    "a perpetual policy has no length of its own; leave duration_s unset "
+                    "(a gait runs until told otherwise; a held pose gets --hold when added as a skill)"
+                )
+            if unwind_s is not None and unwind_s <= 0:
+                raise ManifestError("unwind_s must be > 0 when given")
+            if chain:
+                raise ManifestError("chain is for episodic one-shots a held button repeats")
+        if slot is not None and slot not in SLOTS:
+            raise ManifestError(f"slot must be one of {SLOTS}, not {slot!r}")
+        command: dict[str, Any] = {
+            "encoding": "constant",
+            "idle": [float(v) for v in idle],
+            "twist": "unused (zeros)",
+            "head": "unused (zeros)",
+            "body": "unused (zeros)",
+        }
+        if command_help:
+            command.update(command_help)
+
+    elif encoding == "phase":
+        # The daemon drives this one: it advances a phase by `dt / ground_pick_period` and
+        # writes `[cos 2*pi*phi, sin 2*pi*phi, 0]` into the twist's first two slots, handing
+        # back at `ground_pick_end_phase` (0.7). It never runs from the manifest's own numbers.
+        if kind != "episodic":
             raise ManifestError(
-                "an episodic policy ends itself: say how long it runs with duration_s > 0"
+                f"a phase-driven policy is episodic (the daemon hands it back), not {kind!r}"
             )
+        if period_s is None or period_s <= 0:
+            raise ManifestError(
+                "a phase-driven policy needs period_s > 0: the daemon advances the phase by dt/period"
+            )
+        if end_phase is None:
+            end_phase = PHASE_END_PHASE
+        if not 0 < end_phase < 1:
+            raise ManifestError(f"end_phase {end_phase} is outside (0, 1)")
+        computed = period_s * end_phase
+        if duration_s is not None and abs(duration_s - computed) > 1e-6:
+            raise ManifestError(
+                f"duration_s {duration_s} contradicts period_s * end_phase = {computed}"
+            )
+        # Rounded so a period the reader typed to six decimals does not give the manifest a
+        # duration of 9.4200001.
+        duration_s = round(computed, 6)
         if unwind_s:
             raise ManifestError(
-                "an episodic policy is already back when duration_s is up; unwind_s is for perpetual"
+                "a phase-driven policy is already back when the phase ends; unwind_s is for perpetual"
             )
-    else:
-        # Two things are perpetual: a gait, which lives in a slot (`policy load walk <repo>`) and
-        # needs nothing here, and a held pose like the flamingo, which the owner runs as a
-        # one-shot with `policy add --hold` and which then needs `unwind_s` so the robot is not
-        # let go of on one foot. `unwind_s` is what says which.
-        if duration_s is not None:
-            raise ManifestError(
-                "a perpetual policy has no length of its own; leave duration_s unset "
-                "(a gait runs until told otherwise; a held pose gets --hold when added as a skill)"
-            )
-        if unwind_s is not None and unwind_s <= 0:
-            raise ManifestError("unwind_s must be > 0 when given")
         if chain:
             raise ManifestError("chain is for episodic one-shots a held button repeats")
-    if slot is not None and slot not in SLOTS:
-        raise ManifestError(f"slot must be one of {SLOTS}, not {slot!r}")
+        if slot is None:
+            slot = PHASE_SLOT
+        elif slot != PHASE_SLOT:
+            raise ManifestError(
+                f"{PHASE_SLOT} is the only slot the daemon drives a phase in, not {slot!r}"
+            )
+        command = {
+            "encoding": "phase",
+            "idle": [float(v) for v in idle],
+            "twist": (
+                f"phase encoding: [cos 2*pi*phi, sin 2*pi*phi, 0] in {PHASE_SLOTS} "
+                "(the daemon hard-codes these two slots)"
+            ),
+            "head": "unused (zeros)",
+            "body": "unused (zeros)",
+            "slots": PHASE_SLOTS,
+            "period_s": float(period_s),
+            "end_phase": float(end_phase),
+        }
+        if command_help:
+            command.update(command_help)
+
+    else:  # posture_flag
+        if kind not in ("scripted", "perpetual"):
+            raise ManifestError(
+                f"a posture-flag policy is scripted or perpetual, not {kind!r}"
+            )
+        if duration_s is not None:
+            raise ManifestError(
+                "a posture-flag policy is interruptible: the daemon flips the flag, so it has no "
+                "length of its own"
+            )
+        if chain:
+            raise ManifestError("chain is for episodic one-shots a held button repeats")
+        if slot is None:
+            slot = "sitstand"
+        elif slot != "sitstand":
+            raise ManifestError(f"sitstand is the only slot the daemon flips a posture flag in, not {slot!r}")
+        command = {
+            "encoding": "posture_flag",
+            "slot": "twist.vx",
+            "sit": 1.0,
+            "stand": 0.0,
+            "idle": [float(v) for v in idle],
+            "twist": "posture flag: 1 = sit, 0 = stand (the daemon hard-codes the twist.vx slot)",
+            "head": "unused (zeros)",
+            "body": "unused (zeros)",
+        }
+        if command_help:
+            command.update(command_help)
+
     if action_scale is not None and not 0 < action_scale <= 2.0:
         raise ManifestError(f"action_scale {action_scale} is outside (0, 2]")
     if len(idle) != 3:
         raise ManifestError("idle is a 3-vector twist")
-
-    command: dict[str, Any] = {
-        "encoding": "constant",
-        "idle": [float(v) for v in idle],
-        "twist": "unused (zeros)",
-        "head": "unused (zeros)",
-        "body": "unused (zeros)",
-    }
-    if command_help:
-        command.update(command_help)
 
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -168,7 +290,11 @@ def build_manifest(
         "description": description,
         "command": command,
     }
-    if kind == "episodic":
+    if encoding == "posture_flag":
+        # A posture-flag policy has no length of its own; the daemon owns the timing.
+        if unwind_s is not None:
+            manifest["unwind_s"] = float(unwind_s)
+    elif kind == "episodic":
         manifest["duration_s"] = float(duration_s)  # type: ignore[arg-type]
         manifest["chain"] = bool(chain)
     else:
@@ -184,6 +310,30 @@ def build_manifest(
     if eval:
         manifest["eval"] = eval
     return manifest
+
+
+def build_phase_manifest(
+    *,
+    name: str,
+    description: str,
+    period_s: float,
+    end_phase: float | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """A phase-driven (class C) manifest: the daemon drives the phase, the owner loads a slot.
+
+    ``duration_s`` is not asked for — it is ``period_s * end_phase``, the window the daemon
+    actually gives the policy before it hands back.
+    """
+    return build_manifest(
+        name=name,
+        kind="episodic",
+        description=description,
+        encoding="phase",
+        period_s=period_s,
+        end_phase=end_phase,
+        **kwargs,
+    )
 
 
 def validate_manifest(manifest: dict[str, Any]) -> None:
@@ -211,12 +361,33 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
     if kind is not None and kind not in (*KINDS, "scripted"):
         raise ManifestError(f"kind {kind!r} is not one of episodic, perpetual, scripted")
     encoding = (manifest.get("command") or {}).get("encoding")
-    if encoding is not None and encoding not in ("constant", "phase", "posture_flag"):
+    if encoding is not None and encoding not in ENCODINGS:
         raise ManifestError(f"command.encoding {encoding!r} is not one the daemon drives")
     if kind == "episodic" and encoding in (None, "constant"):
         duration = manifest.get("duration_s")
         if duration is None or duration <= 0:
             raise ManifestError("an episodic constant-command policy needs duration_s > 0")
+    if encoding == "phase":
+        command = manifest.get("command") or {}
+        period = command.get("period_s")
+        if period is None or period <= 0:
+            raise ManifestError("a phase-driven policy needs command.period_s > 0")
+        end = command.get("end_phase")
+        if end is not None and not 0 < end < 1:
+            raise ManifestError(f"command.end_phase {end} is outside (0, 1)")
+        duration = manifest.get("duration_s")
+        if duration is None or duration <= 0:
+            raise ManifestError("a phase-driven episodic policy needs duration_s > 0")
+        expected = period * (PHASE_END_PHASE if end is None else end)
+        if abs(duration - expected) > 1e-6 + abs(expected) * 1e-9:
+            raise ManifestError(
+                f"duration_s {duration} contradicts period_s * end_phase = {expected}"
+            )
+        slot = manifest.get("slot")
+        if slot is not None and slot != PHASE_SLOT:
+            raise ManifestError(
+                f"{PHASE_SLOT} is the only slot the daemon drives a phase in, not {slot!r}"
+            )
     idle = (manifest.get("command") or {}).get("idle")
     if idle is not None and len(idle) != 3:
         raise ManifestError("command.idle is a 3-vector twist")
@@ -313,13 +484,56 @@ def smoke_run_onnx(path: Path, steps: int = 50, seed: int = 0) -> None:
 # What else goes in the repo.
 
 
+def encoding_of(manifest: dict[str, Any]) -> str:
+    """The command encoding the daemon reads. Absent means constant."""
+    return ((manifest.get("command") or {}).get("encoding") or "constant").lower()
+
+
+def install_class(manifest: dict[str, Any]) -> str:
+    """Which of the four install routes this policy takes. Our site routes on this.
+
+    ``a`` a one-shot skill the owner triggers (`policy add`) — a constant-command episodic
+        policy, or a perpetual held pose added with ``--hold``.
+    ``b`` a gait loaded into a slot (`policy load <slot>`) — a perpetual constant-command policy.
+        It is driven by the caller's live twist, not by the manifest.
+    ``c`` a phase-driven move: the daemon drives it, so it can only go into the ``ground_pick``
+        slot, and the period comes from the robot's configuration, not from the manifest.
+    ``s`` a posture-flag policy: the daemon flips the flag, so it only goes into ``sitstand``.
+    """
+    encoding = encoding_of(manifest)
+    if encoding == "phase":
+        return "c"
+    if encoding == "posture_flag":
+        return "s"
+    kind = (manifest.get("kind") or "episodic").lower()
+    if kind == "perpetual" and manifest.get("unwind_s") is None:
+        return "b"
+    return "a"
+
+
 def install_commands(manifest: dict[str, Any], repo_id: str) -> str:
     """The `robotctl` lines that put this policy on a robot — one story per shape.
 
     Episodic: a skill, length from the manifest. Perpetual with `unwind_s`: a held pose the owner
     runs as a skill with `--hold`. Perpetual without: a gait, loaded into a slot.
+
+    A phase-driven policy cannot be a skill at all — `policy add` refuses it — so it goes into
+    the one slot the daemon drives a phase in, and the robot needs its period configured first.
+    A posture-flag policy is the same story with `sitstand`.
     """
     name = manifest["name"]
+    encoding = encoding_of(manifest)
+    if encoding == "phase":
+        period = (manifest.get("command") or {}).get("period_s")
+        period_text = f"{period:.6f}" if isinstance(period, (int, float)) else period
+        return (
+            "# one-time on the robot: sudo robotctl configure, then under [policy]\n"
+            "#   allow_community = true\n"
+            f"#   ground_pick_period = {period_text}   # the daemon drives the phase at this period\n"
+            f"sudo robotctl policy load {PHASE_SLOT} {repo_id}"
+        )
+    if encoding == "posture_flag":
+        return f"sudo robotctl policy load sitstand {repo_id}"
     if manifest["kind"] == "episodic":
         return f"sudo robotctl policy add {name} {repo_id}\nrobotctl robot do {name}"
     if manifest.get("unwind_s") is not None:
@@ -343,7 +557,21 @@ def render_readme(manifest: dict[str, Any], repo_id: str, base_model: str | None
     description = manifest.get("description", "")
     training = manifest.get("training", {})
     run = install_commands(manifest, repo_id)
-    if kind == "episodic":
+    encoding = encoding_of(manifest)
+    if encoding == "phase":
+        period = (manifest.get("command") or {}).get("period_s")
+        timing = (
+            f"Runs {manifest['duration_s']} s and returns itself to a standing pose. "
+            f"The robot drives this one through a phase of {period} s, so it goes into the "
+            f"`{PHASE_SLOT}` slot and the robot's `ground_pick_period` has to match — "
+            "the period in this manifest is read by nobody."
+        )
+    elif encoding == "posture_flag":
+        timing = (
+            "Sits and stands on the robot's own command; it lives in the `sitstand` slot, "
+            "which is the only one the robot flips a posture flag in."
+        )
+    elif kind == "episodic":
         timing = f"Runs {manifest['duration_s']} s and returns itself to a standing pose."
         if manifest.get("chain"):
             timing += " Holding the button chains another run."
