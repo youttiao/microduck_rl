@@ -38,6 +38,43 @@
        .unwrap_or(DEFAULT_GROUND_PICK_END_PHASE),    // 0.7，且没有对应的 config 键
    ```
 
+   **真机完全不管这个数对不对** —— `Params::validate` 从不检查它，TUI 的
+   `Kind::OptionalFloat` 也只做一次 `input.parse::<f64>()`。零、负数、离谱的值都会被照单全收：
+   - `0` → `dt / 0` → 相位在第一个 tick 就冲过交还点 → **动作根本不跑**
+   - 负数 → 相位永远到不了交还点 → **ground pick 永不结束，机器人锁在够取的姿势里**，
+     别的动作都叫不动
+   - 远大于训练值 → 网络被喂了它没见过的相位采样 → **踉跄、或者摔**
+
+   所以打印出来的那个数是**唯一正确的值，不要改**。
+
+### C 类怎么把周期写进机器人（没有 CLI 的那条路）
+
+`robotctl configure` 是**纯 TUI**，没有 TTY 直接拒绝运行
+（`if !crate::monitor::stdout_is_a_terminal() { return Err("configure is interactive") }`），
+没有 `--set`，也没有 `robotctl config set`。所以 C 类的安装是整套流程里最硌手的一步。
+
+上游库里其实有**正好是安装器想要的那个 setter，而它从来没有被调用过**：
+
+```rust
+// robotd-params/src/edit.rs:833
+pub fn set_key(path: key, value) -> Result<()>
+```
+
+它做的是和 TUI 编辑器**同一套校验 + 原子写**，并且会解析到用户层
+（`/var/lib/robot/robotd.toml`）—— **这是唯一安全的程序化写法**。但它没有暴露在任何 CLI 上。
+
+另一条路是 **`robot.reloadPolicies` 这个 JSON-RPC，走 `/run/robotd.sock`** —— 那就是 reload 的通道，
+**不切电机电源**。
+
+两条路的坑一样要注意：
+
+| 文件 | 写坏了会怎样 |
+|---|---|
+| `/var/lib/robot/robotd.toml`（用户层） | **整层丢弃** —— 任何一个键类型错或范围越界，这层全部作废，机器人静默退回基础层，health 显示 `degraded`。未知键只是被忽略并警告（这种错是安全的） |
+| `/etc/robot/robotd.toml`（基础层） | **致命** —— robotd 退出，systemd `Restart=always` 变成崩溃循环。**永远不要写这里** |
+
+改 `[policy]` 不会掉电机 —— reload 只重读 `[policy]`，`mode` 保持运行中的值。
+
 ---
 
 ## 二、相位配方：动作要占相位的 70%
@@ -170,6 +207,11 @@ uv run python scripts/daemon_decode_sim.py publish-<name>/manifest.json --repo <
 ```
 
 退出码非零 = 会被拒收、会被静默弄坏、或契约断言没过。
+
+**`--strict`** 把警告也变成失败。默认模式下，一个 daemon 肯收但会读歪的 manifest
+（比如散文体的 `entry_pose`、一个它不认识的槽位）仍然退出 0 —— 因为那正是 daemon 对它的行为。
+`uv run publish` 用**严格模式**检查即将上传的那份 `manifest.json`，
+**所以读歪的 manifest 到不了仓库**。
 
 ---
 

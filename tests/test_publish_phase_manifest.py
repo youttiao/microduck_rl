@@ -458,3 +458,52 @@ def test_the_model_card_uses_the_right_article():
     assert "A **perpetual** policy" in m.render_readme(gait, "u/microduck-x")
 
 
+# -- the gate: nothing the daemon would misread reaches a repo ----------------------------------
+
+
+def test_the_publisher_refuses_a_manifest_the_daemon_would_misread(tmp_path, monkeypatch):
+    """The exact bytes that would be uploaded are checked against the daemon's own rules
+    before anything leaves the machine — a prose `entry_pose` reads as standing on the
+    robot, so the policy is refused at the door by `control::pose_blocks`."""
+    from mjlab_microduck.publish import manifest as manifest_module
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    original = manifest_module.build_manifest
+
+    def build_with_a_prose_pose(**kwargs):
+        built = original(**kwargs)
+        built["entry_pose"] = "sitting, after the official alpha_sitstand policy sits the duck down"
+        return built
+
+    monkeypatch.setattr(manifest_module, "build_manifest", build_with_a_prose_pose)
+
+    with pytest.raises(SystemExit) as exit_info:
+        run(PublishConfig(
+            repo="u/microduck-x",
+            kind="episodic",
+            from_run_dir=str(run_dir),
+            dry_run=True,
+        ))
+    assert exit_info.value.code == 2
+    assert not (tmp_path / "publish-x").exists()
+
+
+def test_a_good_manifest_passes_the_gate(tmp_path, monkeypatch):
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert run(PublishConfig(
+        repo="u/microduck-x",
+        kind="episodic",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457142857142858,
+        dry_run=True,
+    )) == 0
+    assert (tmp_path / "publish-x" / "manifest.json").is_file()
+
+

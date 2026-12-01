@@ -21,21 +21,20 @@ from pathlib import Path
 
 import pytest
 
+from mjlab_microduck.publish import daemon_decode as sim
+
 _ROOT = Path(__file__).resolve().parents[1]
 
 
-def _load_sim():
-    """The script lives in scripts/, which is not a package. Load it by path."""
+def _load_script():
+    """The command line lives in scripts/, which is not a package. Load it by path."""
     path = _ROOT / "scripts" / "daemon_decode_sim.py"
     spec = importlib.util.spec_from_file_location("daemon_decode_sim", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module  # dataclasses needs the module registered
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
-
-
-sim = _load_sim()
 
 
 # `RemiFabre/microduck-flamingo-cycle`'s published manifest: the community convention this
@@ -339,7 +338,7 @@ def test_a_good_manifest_passes_every_assertion():
 def test_the_command_line_fails_on_a_mangled_manifest(tmp_path, capsys):
     bad = tmp_path / "manifest.json"
     bad.write_text(json.dumps({**FLAMINGO, "command": {"idle": [0.0, 0.0]}}))
-    assert sim.main([str(bad)]) == 1
+    assert _load_script().main([str(bad)]) == 1
     assert "DISCARDED" in capsys.readouterr().out
 
 
@@ -348,10 +347,79 @@ def test_the_command_line_fails_on_an_entry_pose_the_daemon_cannot_read(tmp_path
     manifest = json.loads(json.dumps(FLAMINGO))
     manifest["entry_pose"] = "perched on a shelf"
     bad.write_text(json.dumps(manifest))
-    assert sim.main([str(bad)]) == 1
+    assert _load_script().main([str(bad)]) == 1
 
 
 def test_the_command_line_passes_on_a_good_one(tmp_path):
     good = tmp_path / "manifest.json"
     good.write_text(json.dumps(FLAMINGO))
-    assert sim.main([str(good)]) == 0
+    assert _load_script().main([str(good)]) == 0
+
+
+# -- strict mode --------------------------------------------------------------------------------
+
+
+def test_strict_fails_on_a_warning_the_plain_mode_only_warns_about():
+    """A slot the daemon does not know is a warning, not a refusal — but a policy naming one
+    would be loaded into a slot the daemon does not have."""
+    manifest = {
+        "name": "x", "kind": "episodic", "duration_s": 1.0, "slot": "jetpack",
+        "command": {"encoding": "constant", "idle": [0.0, 0.0, 0.0]},
+    }
+    result = sim.check_manifest(manifest, strict=True)
+    assert result.accepted  # the daemon would take it
+    assert not result.strict_ok  # but it is not safe to publish
+    assert any("jetpack" in w for w in result.warnings)
+    assert any("jetpack" in p for p in result.problems())
+
+
+def test_a_good_manifest_is_strict_ok():
+    assert sim.check_manifest(FLAMINGO, strict=True).strict_ok
+    assert sim.check_manifest(FLAMINGO, strict=True).problems() == []
+
+
+def test_a_phase_policy_is_strict_ok_even_though_policy_add_refuses_it():
+    """The refusal says which route fits the policy; it is not a defect in the manifest."""
+    manifest = {
+        "schema_version": 2, "model_api": 1, "obs_len": 61, "action_len": 14,
+        "robot": {"model": "microduck"},
+        "name": "cmu43-walk", "kind": "episodic", "duration_s": 9.42, "slot": "ground_pick",
+        "command": {"encoding": "phase", "idle": [0.0, 0.0, 0.0], "period_s": 13.457143, "end_phase": 0.7},
+    }
+    result = sim.check_manifest(manifest, strict=True)
+    assert result.add_refusal is not None
+    assert result.strict_ok
+    assert result.install_class == "c"
+
+
+# -- the install block carries the real period --------------------------------------------------
+
+
+def test_the_install_block_carries_the_actual_period_not_a_placeholder():
+    """The manifest's `period_s` is inert to the robot, so the install instructions have to
+    carry the number to the human — at the precision it was trained at."""
+    manifest = {
+        "name": "cmu43-walk", "kind": "episodic", "duration_s": 9.42, "slot": "ground_pick",
+        "command": {"encoding": "phase", "idle": [0.0, 0.0, 0.0], "period_s": 13.457143, "end_phase": 0.7},
+    }
+    result = sim.check_manifest(manifest)
+    block = "\n".join(result.commands)
+    assert "ground_pick_period = 13.457143" in block
+    assert "<seconds>" not in block
+
+
+def test_the_publisher_and_the_simulator_say_the_same_thing_about_the_period():
+    """Two independent implementations of the install block; they must agree."""
+    from mjlab_microduck.publish import manifest as m
+
+    manifest = m.build_phase_manifest(
+        name="cmu43-walk", description="d", period_s=13.457142857142858,
+    )
+    publisher_block = m.install_commands(manifest, "u/microduck-cmu43-walk")
+    simulator_block = "\n".join(sim.check_manifest(manifest, "u/microduck-cmu43-walk").commands)
+    for line in publisher_block.splitlines():
+        if line.startswith("sudo robotctl policy load"):
+            assert line in simulator_block
+    assert "ground_pick_period = 13.457143" in publisher_block
+    assert "ground_pick_period = 13.457143" in simulator_block
+

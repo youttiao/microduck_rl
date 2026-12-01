@@ -587,7 +587,7 @@ def install_commands(manifest: dict[str, Any], repo_id: str) -> str:
         return (
             "# one-time on the robot: sudo robotctl configure, then under [policy]\n"
             "#   allow_community = true\n"
-            f"#   ground_pick_period = {period_text}   # the daemon drives the phase at this period\n"
+            f"#   ground_pick_period = {period_text}   # the one correct value — do not adjust it\n"
             f"sudo robotctl policy load {PHASE_SLOT} {repo_id}"
         )
     if encoding == "posture_flag":
@@ -675,6 +675,29 @@ def render_readme(manifest: dict[str, Any], repo_id: str, base_model: str | None
         "`manifest.json` follows schema 2 of the microduck policy manifest "
         "(`docs/policy-manifest.md` in the daemon repo).",
     ]
+    if encoding == "phase":
+        # The number the human has to type, and what a wrong one does. The daemon does not
+        # validate `ground_pick_period` at all — it trusts whatever it is given.
+        lines += [
+            "",
+            (
+                f"**`ground_pick_period` is the one number that has to be right.** It is not read "
+                f"from `manifest.json` — the daemon takes it from the robot's own configuration, "
+                f"and on a stock robot it is the OFFICIAL ground pick's rate, not this policy's. "
+                f"Set it to `{(manifest.get('command') or {}).get('period_s')}`, and do not adjust "
+                "it:"
+            ),
+            "",
+            "- `0` — the phase jumps past the hand-back on the first tick, so the move never runs.",
+            (
+                "- a negative number — the phase never reaches the hand-back, so the ground pick "
+                "never ends and the robot stays locked in the reach pose, refusing other moves."
+            ),
+            (
+                "- much larger — the network is fed phase samples it never saw: a miss, a limp, "
+                "or a fall."
+            ),
+        ]
     if base_model:
         lines += ["", f"A remix of [{base_model}](https://huggingface.co/{base_model})."]
     if training:

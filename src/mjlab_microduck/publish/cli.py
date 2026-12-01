@@ -386,6 +386,24 @@ def _default_name(repo: str) -> str:
     return stem.removeprefix("microduck-").removeprefix("microduck_") or stem
 
 
+def _check_manifest_for_the_daemon(path: Path, repo_id: str) -> None:
+    """The gate: would the daemon read this manifest the way it was written?
+
+    Strict, so a warning is a failure too — the two silent failures we know of (a prose
+    `entry_pose`, a slot the daemon does not know) are exactly what a warning is. The file
+    checked is the one about to be uploaded, byte for byte.
+    """
+    from mjlab_microduck.publish import daemon_decode as dd
+
+    result = dd.load_and_check(path, repo_id, strict=True)
+    if result.strict_ok:
+        print(f"[publish] manifest gate: ok (install class {result.install_class})")
+        return
+    for problem in result.problems():
+        print(f"[publish] manifest gate: {problem}", file=sys.stderr)
+    _fail("the manifest would not survive the daemon — not publishing")
+
+
 def run(cfg: PublishConfig) -> int:
     repo_id, name = _resolve_repo(cfg)
     cfg = replace(cfg, repo=repo_id, name=name)
@@ -443,6 +461,7 @@ def run(cfg: PublishConfig) -> int:
         staged.mkdir()
         shutil.copyfile(onnx_path, staged / m.POLICY_FILE)
         (staged / "manifest.json").write_text(m.dump_manifest(manifest))
+        _check_manifest_for_the_daemon(staged / "manifest.json", cfg.repo)
         (staged / "README.md").write_text(m.render_readme(manifest, cfg.repo, cfg.base_model))
         if video is not None:
             shutil.copyfile(video, staged / m.REPLAY_FILE)
