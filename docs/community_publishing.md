@@ -281,13 +281,22 @@ uv run publish --from-run-dir logs/rsl_rl/<exp>/<run> \
 （`microduck-sim/md_sim/policy.py`）。
 
 渲染报告（`fell_over` / `handed_back_at_phi` / `period_used_s` / `period_trained_s` /
-`motion_completes_at_phi` / `notes`）会写进 manifest 的 `eval.render` 块 —— daemon 一个字都不读，
-它是给人看的证据。已经渲染过的话可以自己塞进去：
+`motion_completes_at_phi` / `renderer_version` / `truncated` / `notes`）会写进 manifest 的
+`eval.render` 块 —— daemon 一个字都不读，它是给人看的证据。已经渲染过的话可以自己塞进去：
 
 ```bash
 uv run publish ... --eval-json preview.json      # 报告进 eval.render
 uv run publish ... --preview clip.mp4             # 指定 canonical preview
 ```
+
+三点网站要知道：
+
+- **`renderer_version`** 是"这份报告是哪一版渲染器出的"。报告是**快照**，渲染器修好了它
+  不会自己刷新 —— 拿它跟 `/sim/healthz` 的版本号比，不一致就说明页面上的数字来自旧渲染器。
+- **`fell_over` 判的是躯干朝向，不是高度**。坐下的鸭子是低但笔直，不算摔；`min_up_z` 是
+  躯干 up 轴的最低值（+1 是笔直，低于 0 就是翻了）。
+- **`truncated: true`** 是预览被机器的时间上限截断了 —— 机器慢，不是策略的错。但这时
+  `fell_over: false` 说明不了什么：鸭子可能还没走到会摔的那一步。
 
 ---
 
