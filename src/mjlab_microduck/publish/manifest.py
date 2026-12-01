@@ -265,13 +265,26 @@ def build_manifest(
             end_phase = PHASE_END_PHASE
         if not 0 < end_phase < 1:
             raise ManifestError(f"end_phase {end_phase} is outside (0, 1)")
+        if abs(end_phase - PHASE_END_PHASE) > 1e-9:
+            # The daemon has NO config key for the hand-back point: it is 0.7, always
+            # (`DEFAULT_GROUND_PICK_END_PHASE`; upstream's own `infer_policy.py` stops at
+            # `new_phase >= 0.7`; the official set's `period_s 4.0 x end_phase 0.7` is
+            # `duration_s 2.8`). A manifest claiming another end_phase describes a move the
+            # robot will not play — the move gets cut at 0.7 and the rest is a lie in the
+            # manifest and in the duration_s derived from it.
+            raise ManifestError(
+                f"end_phase {end_phase} is not the one the daemon uses. It has no config key "
+                f"for the hand-back point: it is always {PHASE_END_PHASE}. Write "
+                f"{PHASE_END_PHASE}, and make the move finish by then."
+            )
+        # Rounded so a period the reader typed to six decimals does not give the manifest a
+        # duration of 9.4200001.
+        period_s = round(float(period_s), 6)
         computed = period_s * end_phase
         if duration_s is not None and abs(duration_s - computed) > 1e-6:
             raise ManifestError(
                 f"duration_s {duration_s} contradicts period_s * end_phase = {computed}"
             )
-        # Rounded so a period the reader typed to six decimals does not give the manifest a
-        # duration of 9.4200001.
         duration_s = round(computed, 6)
         if unwind_s:
             raise ManifestError(
@@ -433,6 +446,14 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
         end = command.get("end_phase")
         if end is not None and not 0 < end < 1:
             raise ManifestError(f"command.end_phase {end} is outside (0, 1)")
+        if end is not None and abs(end - PHASE_END_PHASE) > 1e-9:
+            # The daemon has no config key for the hand-back point — it is always
+            # PHASE_END_PHASE, so a manifest claiming another one describes a move the robot
+            # will cut short.
+            raise ManifestError(
+                f"command.end_phase {end} is not the one the daemon uses; it has no config key "
+                f"for it and it is always {PHASE_END_PHASE}"
+            )
         duration = manifest.get("duration_s")
         if duration is None or duration <= 0:
             raise ManifestError("a phase-driven episodic policy needs duration_s > 0")

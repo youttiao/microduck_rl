@@ -13,6 +13,7 @@ recipe that makes it playable to the end, and the paths the publisher writes.
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -106,6 +107,24 @@ def test_the_phase_builder_refuses_what_the_daemon_cannot_drive(kwargs, why):
 def test_a_phase_policy_must_be_episodic():
     with pytest.raises(m.ManifestError, match="episodic"):
         m.build_manifest(name="x", kind="perpetual", description="d", encoding="phase", period_s=4.0)
+
+
+def test_an_end_phase_the_daemon_does_not_use_is_refused():
+    """The daemon has no config key for the hand-back point — it is 0.7, always.
+
+    A manifest claiming another one describes a move the robot will cut short, and a
+    duration_s derived from it is a number nobody will ever see the policy reach.
+    """
+    with pytest.raises(m.ManifestError, match="end_phase"):
+        m.build_manifest(
+            name="x", kind="episodic", description="d", encoding="phase",
+            period_s=4.0, end_phase=0.9,
+        )
+    good = m.build_phase_manifest(name="p", description="d", period_s=4.0)
+    tampered = json.loads(json.dumps(good))
+    tampered["command"]["end_phase"] = 0.9
+    with pytest.raises(m.ManifestError, match="end_phase"):
+        m.validate_manifest(tampered)
 
 
 def test_a_duration_that_contradicts_the_period_is_refused():
@@ -507,3 +526,296 @@ def test_a_good_manifest_passes_the_gate(tmp_path, monkeypatch):
     assert (tmp_path / "publish-x" / "manifest.json").is_file()
 
 
+
+
+# -- the canonical preview: the clip the duck will actually make ----------------------------------
+#
+# Two clips can exist: a REPLAY (a training-time recording) and the canonical PREVIEW — the
+# one at `media/preview.mp4`, the first path `robotctl policy search` looks at. The preview
+# has to show the duck under the DAEMON's rules: for a phase policy, driven at the period
+# the reader will be configured with and handed back at 70% of the cycle. A training-time
+# replay shows something the robot will not do.
+
+
+def test_the_preview_goes_to_the_media_path_and_the_video_to_the_replay_path(tmp_path, monkeypatch):
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    replay = tmp_path / "rollout.mp4"
+    replay.write_bytes(b"replay")
+    preview = tmp_path / "daemon_faithful.mp4"
+    preview.write_bytes(b"preview")
+    monkeypatch.chdir(tmp_path)
+    assert run(PublishConfig(
+        repo="u/microduck-cmu43-walk",
+        kind="episodic",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457142857142858,
+        video=str(replay),
+        preview=str(preview),
+        dry_run=True,
+    )) == 0
+    staged = tmp_path / "publish-cmu43-walk"
+    assert (staged / "media" / "preview.mp4").read_bytes() == b"preview"
+    assert (staged / "replay.mp4").read_bytes() == b"replay"
+
+
+def test_one_clip_fills_both_homes_when_there_is_only_one(tmp_path, monkeypatch):
+    """A `--video` and nothing else: the robot's search and the Hub's widget show the same
+    clip, because there is only one."""
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    clip = tmp_path / "rollout.mp4"
+    clip.write_bytes(b"one clip")
+    monkeypatch.chdir(tmp_path)
+    assert run(PublishConfig(
+        repo="u/microduck-cmu43-walk",
+        kind="episodic",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457142857142858,
+        video=str(clip),
+        dry_run=True,
+    )) == 0
+    staged = tmp_path / "publish-cmu43-walk"
+    assert (staged / "media" / "preview.mp4").read_bytes() == b"one clip"
+    assert (staged / "replay.mp4").read_bytes() == b"one clip"
+
+
+def test_the_render_report_is_recorded_in_the_eval_block(tmp_path, monkeypatch):
+    """The report is what our site shows beside the video: did the duck fall, did the move
+    finish before the hand-back, which period was it driven at. The daemon reads none of it."""
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    report = tmp_path / "preview.json"
+    report.write_text(json.dumps({"fell_over": False, "motion_completes_at_phi": 0.7}))
+    monkeypatch.chdir(tmp_path)
+    assert run(PublishConfig(
+        repo="u/microduck-cmu43-walk",
+        kind="episodic",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457142857142858,
+        eval_json=str(report),
+        dry_run=True,
+    )) == 0
+    written = json.loads((tmp_path / "publish-cmu43-walk" / "manifest.json").read_text())
+    assert written["eval"]["render"]["fell_over"] is False
+    assert written["eval"]["render"]["motion_completes_at_phi"] == 0.7
+
+
+def test_a_render_report_that_is_not_an_object_is_refused(tmp_path, monkeypatch):
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    report = tmp_path / "preview.json"
+    report.write_text("[1, 2, 3]")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exit_info:
+        run(PublishConfig(
+            repo="u/microduck-cmu43-walk",
+            kind="episodic",
+            from_run_dir=str(run_dir),
+            encoding="phase",
+            period_s=13.457142857142858,
+            eval_json=str(report),
+            dry_run=True,
+        ))
+    assert exit_info.value.code == 2
+
+
+# -- the simulator that renders the preview -------------------------------------------------------
+
+
+def _fake_sim(tmp_path: Path) -> Path:
+    """A stand-in for the `microduck-sim` checkout."""
+    sim = tmp_path / "microduck-sim"
+    (sim / "scripts").mkdir(parents=True)
+    (sim / "scripts" / "render_policy.py").write_text("# not the real renderer\n")
+    return sim
+
+
+def test_the_simulator_checkout_is_found_where_it_was_named(tmp_path, monkeypatch):
+    from mjlab_microduck.publish import cli
+
+    sim = _fake_sim(tmp_path)
+    monkeypatch.setenv(cli.SIM_ENV_VAR, str(sim))
+    cfg = cli.PublishConfig()
+    assert cli._sim_root(cfg) == sim.resolve()
+    # And it can be named outright.
+    monkeypatch.delenv(cli.SIM_ENV_VAR)
+    assert cli._sim_root(cli.PublishConfig(sim_repo=str(sim))) == sim.resolve()
+
+
+def test_a_missing_simulator_checkout_is_refused_with_a_way_out(tmp_path, monkeypatch):
+    from mjlab_microduck.publish import cli
+
+    monkeypatch.setenv(cli.SIM_ENV_VAR, str(tmp_path / "nowhere"))
+    monkeypatch.setattr(cli, "_repo_root", lambda: tmp_path / "elsewhere")
+    with pytest.raises(SystemExit) as exit_info:
+        cli._sim_root(cli.PublishConfig())
+    assert exit_info.value.code == 2
+
+
+def test_the_console_script_is_preferred_over_the_script_path(tmp_path):
+    from mjlab_microduck.publish import cli
+
+    sim = _fake_sim(tmp_path)
+    command = cli._render_command(sim)
+    assert command[0].endswith("python") or command[0] == "uv"
+    # With an environment, the console script it installs is the way in.
+    (sim / ".venv" / "bin").mkdir(parents=True)
+    (sim / ".venv" / "bin" / "render-policy").write_text("#!/bin/sh\n")
+    command = cli._render_command(sim)
+    assert command == [str(sim / ".venv" / "bin" / "render-policy")]
+
+
+class _FakeRender:
+    """Stands in for the renderer subprocess.
+
+    Only the render is faked: the publisher also shells out to git for the provenance, and
+    that must keep working.
+    """
+
+    def __init__(self, report: dict, fail: bool = False):
+        self.report = report
+        self.fail = fail
+        self.cmd: list[str] = []
+        self.env: dict = {}
+
+    def __call__(self, cmd, env=None, cwd=None, **kwargs):
+        cmd = list(cmd)
+        if "--out" not in cmd:
+            return subprocess.run(cmd, env=env, cwd=cwd, **kwargs)
+        self.cmd = cmd
+        self.env = dict(env or {})
+        if self.fail:
+            return type("R", (), {"returncode": 3})()
+        out = Path(cmd[cmd.index("--out") + 1])
+        out.write_bytes(b"rendered clip")
+        out.with_suffix(".json").write_text(json.dumps(self.report))
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+
+def test_the_preview_is_rendered_from_the_manifest_and_the_trained_period(tmp_path, monkeypatch):
+    """The renderer reads a folder: the manifest for the class and the period the robot will
+    be configured with, and the training config for the period the policy was TRAINED at.
+    The two are the whole point — a policy trained at the wrong one is cut off at 70%."""
+    from mjlab_microduck.publish import cli
+
+    run_dir = _run_dir(tmp_path)
+    env_yaml = run_dir / "params" / "env.yaml"
+    env_yaml.parent.mkdir(parents=True)
+    env_yaml.write_text("commands:\n  twist:\n    period: 9.42\n")
+
+    sim = _fake_sim(tmp_path)
+    monkeypatch.setenv(cli.SIM_ENV_VAR, str(sim))
+    fake = _FakeRender({"fell_over": False, "motion_completes_at_phi": 1.0})
+    monkeypatch.setattr(cli.subprocess, "run", fake)
+    monkeypatch.chdir(tmp_path)
+
+    assert cli.run(cli.PublishConfig(
+        repo="u/microduck-cmu43-walk",
+        kind="episodic",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457143,
+        render_preview=True,
+        dry_run=True,
+    )) == 0
+
+    # The renderer was pointed at a folder holding the manifest, the weights and the
+    # training config — not at the run directory.
+    render_onnx = Path(fake.cmd[fake.cmd.index("--onnx") + 1])
+    render_dir = render_onnx.parent
+    assert (render_dir / "manifest.json").is_file()
+    assert (render_dir / "params" / "env.yaml").is_file()
+    rendered_manifest = json.loads((render_dir / "manifest.json").read_text())
+    # The manifest the renderer saw is the one that gets published.
+    published = json.loads((tmp_path / "publish-cmu43-walk" / "manifest.json").read_text())
+    assert rendered_manifest["command"]["period_s"] == published["command"]["period_s"]
+    assert rendered_manifest["eval"]["install_class"] == "c"
+    # The renderer is told where the training checkout is, for the scene and the phase rules.
+    assert fake.env["MICRODUCK_RL"].endswith("microduck_rl")
+
+    staged = tmp_path / "publish-cmu43-walk"
+    assert (staged / "media" / "preview.mp4").read_bytes() == b"rendered clip"
+    assert (staged / "replay.mp4").read_bytes() == b"rendered clip"
+    assert published["eval"]["render"]["motion_completes_at_phi"] == 1.0
+
+
+def test_a_given_video_keeps_the_replay_and_the_render_keeps_the_preview(tmp_path, monkeypatch):
+    from mjlab_microduck.publish import cli
+
+    run_dir = _run_dir(tmp_path)
+    replay = tmp_path / "rollout.mp4"
+    replay.write_bytes(b"training replay")
+    sim = _fake_sim(tmp_path)
+    monkeypatch.setenv(cli.SIM_ENV_VAR, str(sim))
+    monkeypatch.setattr(cli.subprocess, "run", _FakeRender({"fell_over": False}))
+    monkeypatch.chdir(tmp_path)
+
+    assert cli.run(cli.PublishConfig(
+        repo="u/microduck-cmu43-walk",
+        kind="episodic",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457143,
+        video=str(replay),
+        render_preview=True,
+        dry_run=True,
+    )) == 0
+    staged = tmp_path / "publish-cmu43-walk"
+    assert (staged / "media" / "preview.mp4").read_bytes() == b"rendered clip"
+    assert (staged / "replay.mp4").read_bytes() == b"training replay"
+
+
+def test_two_canonical_previews_are_refused(tmp_path, monkeypatch):
+    from mjlab_microduck.publish import cli
+
+    run_dir = _run_dir(tmp_path)
+    preview = tmp_path / "daemon_faithful.mp4"
+    preview.write_bytes(b"preview")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exit_info:
+        cli.run(cli.PublishConfig(
+            repo="u/microduck-cmu43-walk",
+            kind="episodic",
+            from_run_dir=str(run_dir),
+            encoding="phase",
+            period_s=13.457143,
+            preview=str(preview),
+            render_preview=True,
+            dry_run=True,
+        ))
+    assert exit_info.value.code == 2
+
+
+def test_a_renderer_that_fails_stops_the_publish(tmp_path, monkeypatch):
+    from mjlab_microduck.publish import cli
+
+    run_dir = _run_dir(tmp_path)
+    sim = _fake_sim(tmp_path)
+    monkeypatch.setenv(cli.SIM_ENV_VAR, str(sim))
+
+    def _fail(cmd, env=None, cwd=None, **kwargs):
+        if "--out" not in list(cmd):
+            return subprocess.run(cmd, env=env, cwd=cwd, **kwargs)
+        return type("R", (), {"returncode": 3})()
+    monkeypatch.setattr(cli.subprocess, "run", _fail)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exit_info:
+        cli.run(cli.PublishConfig(
+            repo="u/microduck-cmu43-walk",
+            kind="episodic",
+            from_run_dir=str(run_dir),
+            encoding="phase",
+            period_s=13.457143,
+            render_preview=True,
+            dry_run=True,
+        ))
+    assert exit_info.value.code == 2
+    assert not (tmp_path / "publish-cmu43-walk").exists()

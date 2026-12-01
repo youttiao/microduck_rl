@@ -15,16 +15,24 @@
     uv run publish --onnx walk.onnx --repo <user>/microduck-my-walk --kind perpetual --slot walk
 
 Either way the repo gets `policy.onnx`, a schema-2 `manifest.json` and a README (plus `replay.mp4`
-and `media/preview.mp4` when given `--video`), the file is
+and `media/preview.mp4` when there is a clip to put there), the file is
 checked for the 61 -> 14 shape and smoke-run before anything is uploaded, and an existing
 `policy.onnx` is not overwritten without `--force`. `--dry-run` writes the repo contents to a
 local directory and stops.
+
+The canonical preview — the clip at `media/preview.mp4`, the first path `robotctl policy search`
+looks at — is the one the SIMULATOR renders (`--render-preview`, the `microduck-sim` repo): the
+duck under the daemon's own rules, driven at the period the reader will be configured with and
+handed back at 70% of the cycle. A training-time replay shows something the robot will not do.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, replace
@@ -63,10 +71,29 @@ class PublishConfig:
     exported, or re-exports the newest `model_<N>.pt` in it. No wandb, no network."""
     video: str | None = None
     """An MP4 of the policy running. Produced by the renderer in the `microduck-sim` repo:
-    `uv run --project ../microduck-sim scripts/render_policy.py --onnx policy.onnx --out clip.mp4`
-    (add `--class c --period-s <s>` for a phase policy — the period is what the robot plays it at).
-    Uploaded as `media/preview.mp4` (the path `robotctl policy search` looks for first) and
-    `replay.mp4`."""
+    `uv run --project ../microduck-sim render-policy --onnx policy.onnx --out clip.mp4`
+    (a phase policy also needs `--encoding phase --install-class c --period-s <s>` —
+    the period is what the robot will play it at). Uploaded as `replay.mp4`, which the
+    Hub's replay widget shows."""
+    preview: str | None = None
+    """The canonical preview clip, uploaded as `media/preview.mp4` — the path
+    `robotctl policy search` looks for first. Give it the clip that shows the duck under the
+    daemon's OWN rules: for a phase policy, driven at the period the reader will configure,
+    not the one it was trained at. Falls back to `--video`."""
+    eval_json: str | None = None
+    """A JSON report recorded in the manifest's `eval` block — e.g. the one the renderer
+    writes beside its clip (`fell_over`, `handed_back_at_phi`, `motion_completes_at_phi`,
+    `period_used_s` vs `period_trained_s`). The daemon reads none of it; it is the evidence
+    our site shows on the policy page."""
+    render_preview: bool = False
+    """Render the canonical preview with the simulator in the `microduck-sim` repo and upload
+    it as `media/preview.mp4`. The clip shows the duck under the DAEMON's rules — for a
+    phase policy, driven at the period the reader will configure and handed back at 70% of
+    the cycle — which is not what a training-time replay shows. The render's report is
+    recorded in the manifest's `eval.render`."""
+    sim_repo: str | None = None
+    """Where the `microduck-sim` checkout is. Default: `$MICRODUCK_SIM`, else the sibling
+    directory."""
 
     base_model: str | None = None
     """Remix: the Hub repo of the policy this one was trained from (warm start / fine-tune).
@@ -389,6 +416,109 @@ def _default_name(repo: str) -> str:
     return stem.removeprefix("microduck-").removeprefix("microduck_") or stem
 
 
+# -- the canonical preview ----------------------------------------------------------------------
+
+
+#: Where the `microduck-sim` checkout is, when it is not the sibling directory.
+SIM_ENV_VAR = "MICRODUCK_SIM"
+
+
+def _repo_root() -> Path:
+    """This checkout's root."""
+    return Path(__file__).resolve().parents[3]
+
+
+def _sim_root(cfg: PublishConfig) -> Path:
+    """The `microduck-sim` checkout that renders the preview."""
+    candidates: list[Path] = []
+    if cfg.sim_repo:
+        candidates.append(Path(cfg.sim_repo).expanduser())
+    env = os.environ.get(SIM_ENV_VAR)
+    if env:
+        candidates.append(Path(env).expanduser())
+    candidates.append(_repo_root().parent / "microduck-sim")
+    for candidate in candidates:
+        if (candidate / "scripts" / "render_policy.py").is_file():
+            return candidate.resolve()
+    _fail(
+        "--render-preview needs the microduck-sim checkout (the renderer). Looked in "
+        + ", ".join(str(c) for c in candidates)
+        + f". Set {SIM_ENV_VAR} or --sim-repo."
+    )
+
+
+def _render_command(sim_root: Path) -> list[str]:
+    """How to run the renderer."""
+    script = sim_root / "scripts" / "render_policy.py"
+    console = sim_root / ".venv" / "bin" / "render-policy"
+    if console.is_file():
+        return [str(console)]
+    venv_python = sim_root / ".venv" / "bin" / "python"
+    if venv_python.is_file():
+        return [str(venv_python), str(script)]
+    # No environment yet: let uv make one, from the project's own lock.
+    return ["uv", "run", "--project", str(sim_root), "python", str(script)]
+
+
+def _render_preview(
+    cfg: PublishConfig, workdir: Path, onnx_path: Path, manifest: dict, training: dict
+) -> tuple[Path, dict]:
+    """Render the canonical preview — the clip that shows what the ROBOT will do.
+
+    The renderer reads a FOLDER: the manifest for the install class, the period the reader
+    will be told to configure and the duration; the training config for the period the
+    policy was TRAINED at. The two periods are the whole point — a phase policy trained at
+    the wrong one is cut off at 70% of the cycle, and a preview that hid that would be
+    lying. (The simulator reuses upstream's own `update_ground_pick_phase`, so the hand-back
+    lands where the daemon's lands.)
+
+    Returns the clip and the report.
+    """
+    sim_root = _sim_root(cfg)
+    render_dir = workdir / "render"
+    (render_dir / "params").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(onnx_path, render_dir / m.POLICY_FILE)
+    (render_dir / "manifest.json").write_text(m.dump_manifest(manifest))
+    if cfg.from_run_dir:
+        env_yaml = Path(cfg.from_run_dir) / "params" / "env.yaml"
+        if env_yaml.is_file():
+            shutil.copyfile(env_yaml, render_dir / "params" / "env.yaml")
+
+    out = render_dir / "preview.mp4"
+    cmd = [
+        *_render_command(sim_root),
+        "--onnx",
+        str(render_dir / m.POLICY_FILE),
+        "--out",
+        str(out),
+    ]
+    task_id = training.get("task_id")
+    if task_id:
+        cmd += ["--task-id", str(task_id)]
+
+    print(f"[publish] rendering the preview with {sim_root}", flush=True)
+    env = dict(os.environ)
+    # The renderer reads the training checkout for the scene and the phase rules.
+    env["MICRODUCK_RL"] = str(_repo_root())
+    try:
+        result = subprocess.run(cmd, env=env, cwd=str(sim_root), check=False)
+    except OSError as e:
+        _fail(f"--render-preview: cannot run the renderer ({e})")
+    if result.returncode != 0:
+        _fail(f"--render-preview: the renderer failed (exit {result.returncode})")
+
+    report_path = out.with_suffix(".json")
+    if not report_path.is_file():
+        _fail(f"--render-preview: the renderer wrote no report at {report_path}")
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        _fail(f"--render-preview: cannot read the render report ({e})")
+    if not isinstance(report, dict):
+        _fail("--render-preview: the render report is not a JSON object")
+    return out, report
+
+
 def _check_manifest_for_the_daemon(path: Path, repo_id: str) -> None:
     """The gate: would the daemon read this manifest the way it was written?
 
@@ -413,6 +543,17 @@ def run(cfg: PublishConfig) -> int:
     video = Path(cfg.video) if cfg.video is not None else None
     if video is not None and (not video.is_file() or video.suffix.lower() != ".mp4"):
         _fail(f"--video {cfg.video}: expected an existing .mp4 file")
+    preview = Path(cfg.preview) if cfg.preview is not None else None
+    if preview is not None and (not preview.is_file() or preview.suffix.lower() != ".mp4"):
+        _fail(f"--preview {cfg.preview}: expected an existing .mp4 file")
+    if preview is None:
+        # One clip, two homes: the Hub's replay widget and the robot's search both get it.
+        preview = video
+    eval_json = Path(cfg.eval_json) if cfg.eval_json is not None else None
+    if eval_json is not None and not eval_json.is_file():
+        _fail(f"--eval-json {cfg.eval_json}: expected an existing file")
+    if cfg.render_preview and cfg.preview is not None:
+        _fail("--render-preview and --preview are two different canonical previews; give one")
 
     workdir = Path(tempfile.mkdtemp(prefix="microduck-publish-"))
     try:
@@ -430,6 +571,17 @@ def run(cfg: PublishConfig) -> int:
         eval_block: dict = {}
         if cfg.license:
             eval_block["license"] = cfg.license
+        if eval_json is not None:
+            # What the render measured: did the duck fall over, did the move finish before
+            # the hand-back, was the period the one it was trained at. The daemon reads none
+            # of this — it is the evidence our site shows on the policy page.
+            try:
+                report = json.loads(eval_json.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as e:
+                _fail(f"--eval-json {cfg.eval_json}: cannot read it ({e})")
+            if not isinstance(report, dict):
+                _fail(f"--eval-json {cfg.eval_json}: expected a JSON object")
+            eval_block["render"] = report
         manifest = m.build_manifest(
             name=name,
             kind=cfg.kind,
@@ -463,14 +615,29 @@ def run(cfg: PublishConfig) -> int:
         staged = workdir / "repo"
         staged.mkdir()
         shutil.copyfile(onnx_path, staged / m.POLICY_FILE)
+
+        if cfg.render_preview:
+            # The canonical preview: the duck under the daemon's own rules. It needs the
+            # manifest (for the class and the period the robot will be configured with),
+            # so it is rendered from a copy of it — and the report it produces goes back
+            # into the manifest, as the evidence our site shows beside the video.
+            clip, report = _render_preview(cfg, workdir, onnx_path, manifest, training)
+            manifest.setdefault("eval", {})["render"] = report
+            preview = clip
+            if video is None:
+                # The render is a replay too, and it is the honest one.
+                video = clip
+
         (staged / "manifest.json").write_text(m.dump_manifest(manifest))
         _check_manifest_for_the_daemon(staged / "manifest.json", cfg.repo)
         (staged / "README.md").write_text(m.render_readme(manifest, cfg.repo, cfg.base_model))
         if video is not None:
             shutil.copyfile(video, staged / m.REPLAY_FILE)
-            preview = staged / m.PREVIEW_FILE
-            preview.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(video, preview)
+        if preview is not None:
+            # The path the robot's `policy search` looks for first.
+            preview_path = staged / m.PREVIEW_FILE
+            preview_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(preview, preview_path)
 
         if cfg.dry_run:
             dest = Path.cwd() / f"publish-{name}"

@@ -17,6 +17,12 @@ flags. The point is that the two things a human gets wrong are checked here inst
 
     python scripts/phase_recipe.py --task Mjlab-Expressive-Cmu43T01Walk-MicroDuck
     python scripts/publish_from_run.py <run dir> --repo <user>/microduck-cmu43-walk --dry-run
+
+With `--render-preview` the canonical preview (`media/preview.mp4`, the first path
+`robotctl policy search` looks at) is rendered by the simulator in the `microduck-sim` repo:
+the duck under the daemon's own rules — for a phase policy, driven at the period the reader
+will be configured with and handed back at 70% of the cycle. A training-time replay shows
+something the robot will not do. The render's report is recorded in the manifest's `eval.render`.
 """
 
 from __future__ import annotations
@@ -139,6 +145,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--duration-s", type=float, default=None, help="how long a one-shot runs")
     parser.add_argument("--period-s", type=float, default=None, help="override the phase period")
     parser.add_argument("--video", default=None, help="an MP4 of the policy running")
+    parser.add_argument("--preview", default=None,
+                        help="the canonical preview clip (uploaded as media/preview.mp4)")
+    parser.add_argument("--eval-json", default=None,
+                        help="a render report to record in the manifest's eval block")
+    parser.add_argument("--render-preview", action="store_true",
+                        help="render the canonical preview with the simulator in the "
+                             "microduck-sim repo: the duck under the daemon's own rules, "
+                             "driven at the period the reader will be configured with")
+    parser.add_argument("--sim-repo", default=None,
+                        help="where the microduck-sim checkout is (default: $MICRODUCK_SIM, "
+                             "else the sibling directory)")
     parser.add_argument("--dry-run", action="store_true", help="write the repo locally and stop")
     parser.add_argument("--no-private", action="store_true", help="make the Hub repo public")
     args = parser.parse_args(argv)
@@ -171,6 +188,10 @@ def main(argv: list[str] | None = None) -> int:
         from_run_dir=str(run_dir),
         license=args.license,
         video=args.video,
+        preview=args.preview,
+        eval_json=args.eval_json,
+        render_preview=args.render_preview,
+        sim_repo=args.sim_repo,
         dry_run=args.dry_run,
         private=not args.no_private,
     )
@@ -194,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"not {period:g} s. The daemon will drive it at {period:g} s and cut it at 70% of "
                 "the cycle, so the move will be truncated. Retrain the task with the motion's "
                 f"period set to {recipe.period_s:.6f} (see scripts/phase_recipe.py) before "
-                "publishing it.",
+                "publishing it. --render-preview would show the truncation in the clip.",
                 file=sys.stderr,
             )
         if recipe.needs_new_settle_from:
