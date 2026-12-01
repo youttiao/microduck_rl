@@ -119,6 +119,15 @@ uv run publish --from-run-dir logs/rsl_rl/<exp>/<run> \
 
 `--task` 可以一起给（用来写溯源），它不算第二个来源。
 
+### 仓库 id 和溯源里的 owner
+
+- **`--repo` 可以只给名字**，或者干脆只给 `--name`：owner 从**登录的账号**来
+  （`hf auth login` 那个），拿不到就退回 checkout 自己的远端 owner。
+  显式写 `<owner>/<name>` 原样使用，而且**不联网**。
+- **`training.repo` 读的是 checkout 自己的 `origin` 远端**，不是写死的
+  `pollen-robotics/microduck_rl`。**从 fork 训出来的策略不该声称来自上游** ——
+  指向错仓库的溯源比没有溯源更糟。
+
 ---
 
 ## 四、上架之前先让真机"读"一遍
@@ -145,13 +154,22 @@ uv run python scripts/daemon_decode_sim.py publish-<name>/manifest.json --repo <
 它会报：
 
 - manifest 会不会被**整份丢弃**（类型检查，照抄 serde 的规则）
+- **两条按名字断言的契约**：`command.idle` 恰好三个数、和 `entry_pose` 是 daemon 认得的姿势
+  —— 断言是直接读原始文件的，所以**即使 manifest 会被丢弃也照样报出来**
 - 真机会不会**拒收**（就那四条：`obs_len != 61`、`action_len != 14`、
   `model_api > daemon 的`、`robot.model != "microduck"`）
 - `policy add` 会不会**拒收**（encoding 非 constant）
 - 这个策略落在**哪一类**，以及对应的 `robotctl` 命令
 - 哪些字段真机**根本不看**（`slot` / `training` / `eval` / `media` / `command.slots` …）
 
-退出码非零 = 会被拒收或会被静默弄坏。
+输出长这样：
+
+```
+   assert command.idle is exactly three numbers: ok — [0.0, 0.0, 0.0]
+   assert entry_pose is a pose the daemon knows: ok — 'standing'
+```
+
+退出码非零 = 会被拒收、会被静默弄坏、或契约断言没过。
 
 ---
 
