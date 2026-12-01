@@ -25,6 +25,10 @@ from mjlab_microduck.publish import manifest as m
 
 _ROOT = Path(__file__).resolve().parents[1]
 
+#: The real `subprocess.run`, kept before anything patches it: the publisher also shells out
+#: to git for the provenance, and that call must keep working.
+_REAL_RUN = subprocess.run
+
 
 def _tiny_policy(path: Path, obs_len: int = m.OBS_LEN, action_len: int = m.ACTION_LEN) -> Path:
     """A one-layer 'policy' with the daemon's shape, so the ONNX checks run without torch."""
@@ -685,13 +689,22 @@ class _FakeRender:
         self.fail = fail
         self.cmd: list[str] = []
         self.env: dict = {}
+        self.folder: dict[str, bytes] = {}
 
     def __call__(self, cmd, env=None, cwd=None, **kwargs):
         cmd = list(cmd)
         if "--out" not in cmd:
-            return subprocess.run(cmd, env=env, cwd=cwd, **kwargs)
+            return _REAL_RUN(cmd, env=env, cwd=cwd, **kwargs)
         self.cmd = cmd
         self.env = dict(env or {})
+        # The render folder is a temporary directory the publisher cleans up afterwards, so
+        # what it held is remembered here rather than read back later.
+        render_dir = Path(cmd[cmd.index("--onnx") + 1]).parent
+        self.folder = {
+            path.relative_to(render_dir).as_posix(): path.read_bytes()
+            for path in sorted(render_dir.rglob("*"))
+            if path.is_file()
+        }
         if self.fail:
             return type("R", (), {"returncode": 3})()
         out = Path(cmd[cmd.index("--out") + 1])
@@ -729,11 +742,8 @@ def test_the_preview_is_rendered_from_the_manifest_and_the_trained_period(tmp_pa
 
     # The renderer was pointed at a folder holding the manifest, the weights and the
     # training config — not at the run directory.
-    render_onnx = Path(fake.cmd[fake.cmd.index("--onnx") + 1])
-    render_dir = render_onnx.parent
-    assert (render_dir / "manifest.json").is_file()
-    assert (render_dir / "params" / "env.yaml").is_file()
-    rendered_manifest = json.loads((render_dir / "manifest.json").read_text())
+    assert set(fake.folder) == {"policy.onnx", "manifest.json", "params/env.yaml"}
+    rendered_manifest = json.loads(fake.folder["manifest.json"])
     # The manifest the renderer saw is the one that gets published.
     published = json.loads((tmp_path / "publish-cmu43-walk" / "manifest.json").read_text())
     assert rendered_manifest["command"]["period_s"] == published["command"]["period_s"]
@@ -803,7 +813,7 @@ def test_a_renderer_that_fails_stops_the_publish(tmp_path, monkeypatch):
 
     def _fail(cmd, env=None, cwd=None, **kwargs):
         if "--out" not in list(cmd):
-            return subprocess.run(cmd, env=env, cwd=cwd, **kwargs)
+            return _REAL_RUN(cmd, env=env, cwd=cwd, **kwargs)
         return type("R", (), {"returncode": 3})()
     monkeypatch.setattr(cli.subprocess, "run", _fail)
     monkeypatch.chdir(tmp_path)

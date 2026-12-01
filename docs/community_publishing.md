@@ -230,7 +230,7 @@ uv run python scripts/daemon_decode_sim.py publish-<name>/manifest.json --repo <
 
 ---
 
-## 六、预览视频写两个位置
+## 六、预览视频：replay 和 preview 不是一回事
 
 真机按**路径约定**找预览视频，顺序是：
 
@@ -239,7 +239,50 @@ media/preview.mp4  →  preview.mp4  →  任何 preview* 开头的视频  →  
 ```
 
 上游的 publisher 只写 `replay.mp4`（那是 Hub replay widget 的名字），会落到第 4 条规则上。
-所以现在**两个都写**：`media/preview.mp4` 给 `robotctl policy search`，`replay.mp4` 给 Hub。
+现在**两个都写**：`media/preview.mp4` 给 `robotctl policy search`，`replay.mp4` 给 Hub。
+
+但这两个位置上的**片子应该不是同一段**：
+
+| | 是什么 | 谁看 |
+|---|---|---|
+| `replay.mp4` | 训练时录的回放，或渲染出来的片段 | Hub 的 replay widget |
+| `media/preview.mp4` | **真机自己的规则下**的鸭子 | `robotctl policy search` |
+
+对 C 类来说这两者**不一样**：训练时的回放按**训练用的周期**播，而真机按
+**它自己配的周期**播、相位到 0.7 就交还控制权。给用户看训练时的回放 =
+给用户看一件真机永远不会做的事。所以 canonical preview 由 `microduck-sim` 渲染：
+
+```bash
+# 离线训练机上发布时顺手渲一段
+uv run publish --from-run-dir logs/rsl_rl/<exp>/<run> \
+    --repo <user>/microduck-<name> --encoding phase --period-s 13.457143 \
+    --render-preview --dry-run
+
+# 或者 scripts/publish_from_run.py --render-preview
+```
+
+渲染器在 `microduck-sim` 仓库里（`$MICRODUCK_SIM`，默认找同级目录；
+`--sim-repo` 可以指到别处）。它读的是**一个文件夹**：
+
+```
+<folder>/policy.onnx        # 权重
+<folder>/manifest.json      # 类别 + 真机要配的周期 + 时长
+<folder>/params/env.yaml    # 训练时用的周期（只有从 run 目录发布时才有）
+```
+
+**两个周期是这段预览的全部意义**：manifest 里的 `period_s` 是读者要填进
+`robotd.toml` 的那个数，`params/env.yaml` 里的是策略**训练**时用的数。
+两者不一致 = 真机在 0.70 把动作掐断。渲染器会把这件事写进
+`eval.render.notes` 和 `eval.render.motion_completes_at_phi`，**网站要把它显示在视频旁边**。
+
+渲染报告（`fell_over` / `handed_back_at_phi` / `period_used_s` / `period_trained_s` /
+`motion_completes_at_phi` / `notes`）会写进 manifest 的 `eval.render` 块 —— daemon 一个字都不读，
+它是给人看的证据。已经渲染过的话可以自己塞进去：
+
+```bash
+uv run publish ... --eval-json preview.json      # 报告进 eval.render
+uv run publish ... --preview clip.mp4             # 指定 canonical preview
+```
 
 ---
 
@@ -251,10 +294,11 @@ media/preview.mp4  →  preview.mp4  →  任何 preview* 开头的视频  →  
 <user>/microduck-<name>/
 ├── policy.onnx            # 恰好一个，名字固定
 ├── manifest.json          # schema 2
-├── media/preview.mp4      # 给真机的搜索
+├── media/preview.mp4      # 给真机的搜索：真机自己的规则下渲染的
 ├── replay.mp4             # 给 Hub 的 replay widget
 └── README.md              # 自动生成，不会过期
 ```
 
-manifest 里 `eval` 块记的 `license` 和 `install_class` **daemon 一个都不读** —— 它们是给人看的，
+manifest 里 `eval` 块记的 `license`、`install_class` 和 `render`（渲染报告）
+**daemon 一个都不读** —— 它们是给人看的，
 也是给我们的网站用的（省得网站再推一遍哪一类该怎么装）。
