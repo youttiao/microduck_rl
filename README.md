@@ -287,8 +287,9 @@ uv run publish --onnx output.onnx --repo <user>/microduck-flamingo \
 # A new gait for a slot
 uv run publish --onnx output.onnx --repo <user>/microduck-my-walk --kind perpetual --slot walk
 
-# Ship a rollout video too: uploaded as replay.mp4, which the Hub's replay widget plays
-uv run scripts/render_policy.py output.onnx --seconds 10 --video media/bow.mp4
+# Ship a rollout video too: uploaded as media/preview.mp4 (the path `robotctl policy search`
+# looks for first) and replay.mp4. The renderer is the microduck-sim repo, next door.
+uv run --project ../microduck-sim scripts/render_policy.py --onnx output.onnx --out media/bow.mp4
 uv run publish --onnx output.onnx --repo <user>/microduck-bow --kind episodic --duration-s 4.0 \
     --video media/bow.mp4
 
@@ -329,9 +330,17 @@ wandb (task, commit, branch, dirty flag, run, checkpoint), and refuses to
 overwrite an existing `.onnx` in the repo without `--force`. Repos are created
 private; `--no-private` for public, `--tag v1` to tag the revision.
 
-Only constant-command policies are publishable this way. Phase-driven moves
-(the ground pick) and the posture-flag sit↔stand are driven by the daemon
-itself and live in the official set, `pollen-robotics/microduck-policies`.
+All three command families can be published from here. A **constant-command**
+policy (`--encoding constant`, the default) becomes a one-shot skill the owner
+triggers. A **phase-driven** one (`--encoding phase --period-s <s>`) is what the
+daemon drives itself, so it goes into the `ground_pick` slot and the robot's
+own `[policy] ground_pick_period` has to match — the period in the manifest is
+read by nobody, and the model card says so. A **posture-flag** one
+(`--encoding posture_flag`) is the sit↔stand family and goes into the
+`sitstand` slot. `uv run publish` runs the daemon's own decoding rules over the
+manifest it is about to upload and refuses to publish one the daemon would
+reject or read differently; `scripts/daemon_decode_sim.py` runs the same check
+on any manifest on its own. See `docs/community_publishing.md`.
 
 ## Tests
 

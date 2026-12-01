@@ -62,8 +62,11 @@ class PublishConfig:
     """A training run directory (`logs/rsl_rl/<exp>/<run>`). Uses the ONNX the run already
     exported, or re-exports the newest `model_<N>.pt` in it. No wandb, no network."""
     video: str | None = None
-    """An MP4 of the policy running (e.g. from scripts/render_policy.py). Uploaded as
-    `media/preview.mp4` (the path `robotctl policy search` looks for first) and `replay.mp4`."""
+    """An MP4 of the policy running. Produced by the renderer in the `microduck-sim` repo:
+    `uv run --project ../microduck-sim scripts/render_policy.py --onnx policy.onnx --out clip.mp4`
+    (add `--class c --period-s <s>` for a phase policy — the period is what the robot plays it at).
+    Uploaded as `media/preview.mp4` (the path `robotctl policy search` looks for first) and
+    `replay.mp4`."""
 
     base_model: str | None = None
     """Remix: the Hub repo of the policy this one was trained from (warm start / fine-tune).
