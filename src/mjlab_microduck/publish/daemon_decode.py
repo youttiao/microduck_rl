@@ -308,7 +308,7 @@ def _install_class(
 
     if encoding == "phase":
         # The period is the robot's, not the manifest's — so the number has to reach the
-        # human, at the precision it was trained at.
+        # human, at the precision the manifest states it.
         period = command.get("period_s")
         return "c", [
             "# one-time on the robot: sudo robotctl configure, then under [policy]",
@@ -445,8 +445,8 @@ def decode_manifest(data: Any, repo_id: str | None = None) -> DecodeResult:
                 "phase past the hand-back on the first tick, so the move never runs; a "
                 "negative number never reaches the hand-back, so the ground pick never ends "
                 "and the robot stays locked in the reach pose; a much larger period feeds "
-                "the network phase samples it never saw. The number above is the one the "
-                "policy was trained at."
+                "the network phase samples it never saw. The number above is the one to "
+                "type, exactly as written — do not adjust it."
             )
     if encoding_lc == "posture_flag":
         result.notes.append(
