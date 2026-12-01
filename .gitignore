@@ -43,3 +43,6 @@ backup_onnx/
 logdir/.claude/
 logdir/
 logdir/.claude/worktrees/
+
+# publish --dry-run staging dirs
+publish-*/
