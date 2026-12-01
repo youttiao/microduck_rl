@@ -275,6 +275,11 @@ uv run publish --from-run-dir logs/rsl_rl/<exp>/<run> \
 两者不一致 = 真机在 0.70 把动作掐断。渲染器会把这件事写进
 `eval.render.notes` 和 `eval.render.motion_completes_at_phi`，**网站要把它显示在视频旁边**。
 
+`motion_completes_at_phi` 是动作**结束**在哪个相位：**大于 0.7 = 被掐断**
+（daemon 在 0.70 就把控制权拿走了，动作还没播完）；**小于等于 0.7 = 装得下**。
+方向别搞反 —— 模拟器自己的判据是 `completes > 0.7` 就是掐断
+（`microduck-sim/md_sim/policy.py`）。
+
 渲染报告（`fell_over` / `handed_back_at_phi` / `period_used_s` / `period_trained_s` /
 `motion_completes_at_phi` / `notes`）会写进 manifest 的 `eval.render` 块 —— daemon 一个字都不读，
 它是给人看的证据。已经渲染过的话可以自己塞进去：
