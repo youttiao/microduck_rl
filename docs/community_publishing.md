@@ -301,7 +301,7 @@ Windows 上直接能用。渲染走 WGL（Windows 自带 GL 上下文），
 （`microduck-sim/md_sim/policy.py`）。
 
 渲染报告（`fell_over` / `handed_back_at_phi` / `period_used_s` / `period_trained_s` /
-`motion_completes_at_phi` / `renderer_version` / `truncated` / `notes`）会写进 manifest 的
+`motion_completes_at_phi` / `renderer_version` / `renderer_commit` / `truncated` / `notes`）会写进 manifest 的
 `eval.render` 块 —— daemon 一个字都不读，它是给人看的证据。已经渲染过的话可以自己塞进去：
 
 ```bash
@@ -311,11 +311,12 @@ uv run publish ... --preview clip.mp4             # 指定 canonical preview
 
 三点网站要知道：
 
-- **`renderer_version`** 是"这份报告是哪一版渲染器出的"。报告是**快照**，渲染器修好了它
-  不会自己刷新 —— 拿它跟 `/sim/healthz` 的版本号比，不一致就说明页面上的数字来自旧渲染器。
-  **比的是 `@` 前面的那段**，不是整个字符串：服务器是 tar 部署、没有 `.git`，盖的是 `"1"`，
-  而在 git checkout 上渲出来的是 `"1@42f4768"` —— 同一个渲染器，两种写法。`@` 后面那截是
-  具体构建的指纹，不是版本号。
+- **`renderer_version`** 是"这份报告是哪一版渲染器出的"，纯版本号，在哪跑都是同一个字符串。
+  报告是**快照**，渲染器修好了它不会自己刷新 —— 拿它跟 `/sim/healthz` 的版本号比：相等 =
+  快照是当前渲染器出的；不等 = 旧渲染器的快照，该重渲；**没有这个键 = 未知**
+  （早于这个键发布的报告），不是"新鲜"。
+- **`renderer_commit`** 是具体构建的短 commit（tar 部署上是 `null`）。它只回答"这份是哪
+  一份代码出的"，**永远不要拿它当版本比** —— 同一个渲染器在不同 checkout 上是不同的 commit。
 - **`fell_over` 判的是躯干朝向，不是高度**。坐下的鸭子是低但笔直，不算摔；`min_up_z` 是
   躯干 up 轴的最低值（+1 是笔直，低于 0 就是翻了）。
 - **`truncated: true`** 是预览被机器的时间上限截断了 —— 机器慢，不是策略的错。但这时
