@@ -773,22 +773,44 @@ def render_readme(manifest: dict[str, Any], repo_id: str, base_model: str | None
             trained = float(training["trained_period_s"])
             install = (manifest.get("command") or {}).get("period_s")
             lines.append(
-                f"- **trained_period_s**: `{trained:g}` — the phase period the policy was trained "
+                f"- **trained_period_s**: `{trained:.6f}` — the phase period the policy was trained "
                 f"at, read out of the run's `params/env.yaml`."
             )
-            if install is not None and abs(float(install) - trained) > 1e-3:
-                lines.append(
-                    f"  - **it does not match this policy's `command.period_s` ({install:g} s)** — the "
-                    f"robot drives the phase at {install:g} s, but the policy learned the phase at "
-                    f"{trained:g} s, so the move runs at "
-                    f"{100.0 * trained / float(install):.0f}% of its speed and the phase it is fed no "
-                    f"longer lines up with the one it was trained on."
-                )
-            elif install is not None:
-                lines.append(
-                    f"  - the same as `command.period_s` ({install:g} s) — the robot drives the phase "
-                    f"at the rate the policy was trained at."
-                )
+            if install is not None:
+                # The tolerance is relative (a tenth of a percent), so a rounding difference is
+                # not read as a different rate. The site compares the same two numbers the same
+                # way, so the two never contradict each other.
+                ratio = trained / float(install)
+                if abs(ratio - 1.0) <= 0.001:
+                    lines.append(
+                        f"  - the same as `command.period_s` ({float(install):.6f} s) — the robot "
+                        f"drives the phase at the rate the policy was trained at."
+                    )
+                elif ratio < 1.0:
+                    # The robot drives the phase faster than the policy expects, so the move is
+                    # over before the hand-back: the daemon takes the control back at 70% of the
+                    # cycle, with the motion still in the middle.
+                    lines.append(
+                        f"  - **it does not match this policy's `command.period_s` "
+                        f"({float(install):.6f} s)** — the robot drives the phase at "
+                        f"{float(install):.6f} s, but the policy learned the phase at "
+                        f"{trained:.6f} s, so the move runs at {100.0 * ratio:.0f}% of its speed "
+                        f"and **only {100.0 * ratio:.0f}% of it plays**: the daemon hands the "
+                        f"control back at 70% of the cycle, before the move is over."
+                    )
+                else:
+                    # The robot drives the phase slower than the policy expects. The move ends
+                    # before the hand-back, but the robot keeps feeding the policy phase samples
+                    # it has never seen.
+                    over_at = 0.7 / ratio
+                    lines.append(
+                        f"  - **it does not match this policy's `command.period_s` "
+                        f"({float(install):.6f} s)** — the robot drives the phase at "
+                        f"{float(install):.6f} s, but the policy learned the phase at "
+                        f"{trained:.6f} s, so the move runs at {100.0 * ratio:.0f}% of its speed "
+                        f"and the robot keeps feeding the policy phase samples it never saw: the "
+                        f"move is over at phi = {over_at:.2f}, the hand-back is at 0.70."
+                    )
         if training.get("dirty"):
             lines.append("- exported from a checkout with uncommitted changes")
         if training.get("bundle"):

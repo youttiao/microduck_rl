@@ -384,6 +384,51 @@ def test_the_readme_says_so_when_the_two_periods_agree(tmp_path, monkeypatch):
     assert "the rate the policy was trained at" in readme
 
 
+def test_a_difference_inside_a_tenth_of_a_percent_is_not_a_mismatch(tmp_path, monkeypatch):
+    """The two numbers are rounded to six decimals on the way in and out, so the comparison
+    has to be relative — the site compares them the same way, so the two never contradict."""
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    _write_env_yaml(run_dir, 13.4571430)
+    monkeypatch.chdir(tmp_path)
+    assert run(PublishConfig(
+        repo="u/microduck-cmu43-walk",
+        kind="episodic",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457143,
+        dry_run=True,
+    )) == 0
+
+    readme = (tmp_path / "publish-cmu43-walk" / "README.md").read_text()
+    assert "does not match" not in readme
+
+
+def test_a_slower_robot_period_says_the_policy_meets_phases_it_never_saw(tmp_path, monkeypatch):
+    """The other direction is not the same failure. The robot drives the phase slower than the
+    policy expects, so the move ends early — and the robot keeps feeding the policy phase
+    samples it has never seen."""
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    _write_env_yaml(run_dir, 15.0)
+    monkeypatch.chdir(tmp_path)
+    assert run(PublishConfig(
+        repo="u/microduck-cmu43-walk",
+        kind="episodic",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457142857142858,
+        dry_run=True,
+    )) == 0
+
+    readme = (tmp_path / "publish-cmu43-walk" / "README.md").read_text()
+    assert "phase samples it never saw" in readme
+    # and the number is printed the way the reader has to type it — six decimals, verbatim.
+    assert "`15.000000`" in readme
+
+
 def test_the_trained_period_is_read_from_the_twist_command(tmp_path):
     """The env config carries other periods (the obs delays, the actuators); only the twist
     command's one is the phase."""
