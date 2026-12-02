@@ -125,9 +125,14 @@ def make_microduck_expressive_env_cfg(motion: str, play: bool = False, step_prof
         cfg.scene.entities = {"robot": replace(MICRODUCK_GROUND_PICK_ROBOT_CFG, spec_fn=_hip_roll_spec(hip_roll))}
 
     # ── One motion per episode, from φ = 0 (standing) ──────────────────────────
+    # The phase period is T / 0.7, NOT T: the daemon hands the policy back at φ = 0.7 and
+    # drives the phase at the ROBOT's `ground_pick_period`, so the phase the policy sees at a
+    # given wall-clock instant has to be the same in training as it will be on the robot. The
+    # episode is still T seconds — one motion, at its own speed — and the phase reaches exactly
+    # 0.7 when it ends, which is where the daemon takes the control back.
     cfg.episode_length_s = mo.period
     cfg.commands["twist"].randomize_phase = False
-    cfg.commands["twist"].period = mo.period
+    cfg.commands["twist"].period = mo.phase_period
 
     # ── Friction realism: grippy feet + sticky contacts ────────────────────────
     cfg.sim.mujoco.cone = "elliptic"
@@ -154,7 +159,7 @@ def make_microduck_expressive_env_cfg(motion: str, play: bool = False, step_prof
     cfg.rewards["track_head"] = track(("neck_pitch", "head_pitch", "head_yaw", "head_roll"), W_TRACK_HEAD, STD_HEAD)
     cfg.rewards["settle_legs"] = RewardTermCfg(
         func=microduck_mdp.ex_settle_legs, weight=W_SETTLE_LEGS,
-        params={"settle_from": mo.settle_from, "command_name": "twist", **_ramp(mo)},
+        params={"settle_from": mo.settle_phase, "command_name": "twist", **_ramp(mo)},
     )
 
     # ── Feet planted (feet_grounded / feet_flat come from the ground pick) ─────
@@ -213,7 +218,7 @@ def make_microduck_expressive_env_cfg(motion: str, play: bool = False, step_prof
             )
             cfg.rewards["settle_legs_dev"] = RewardTermCfg(
                 func=microduck_mdp.ex_settle_legs_dev, weight=W_SETTLE_LEGS_DEV,
-                params={"settle_from": mo.settle_from, "free": SETTLE_LEGS_DEV_FREE, "command_name": "twist", **_ramp(mo)},
+                params={"settle_from": mo.settle_phase, "free": SETTLE_LEGS_DEV_FREE, "command_name": "twist", **_ramp(mo)},
             )
 
     if isinstance(mo, StepMotion):
@@ -251,7 +256,7 @@ def _add_round2_terms(cfg: ManagerBasedRlEnvCfg, motion: str, mo) -> None:
     )
     cfg.rewards["settle_still"] = RewardTermCfg(
         func=microduck_mdp.ex_settle_still, weight=W_SETTLE_STILL,
-        params={"settle_from": mo.settle_from, "command_name": "twist", **_ramp(mo)},
+        params={"settle_from": mo.settle_phase, "command_name": "twist", **_ramp(mo)},
     )
 
 
@@ -275,8 +280,12 @@ def _add_step_terms(cfg: ManagerBasedRlEnvCfg, motion: str, scale: float) -> Non
 
 
 def _ramp(mo) -> dict:
-    """A data motion is 18 s long: its settle gate ramps over settle_ramp (φ) instead of the default 0.04."""
-    return {"ramp": mo.settle_ramp} if isinstance(mo, DataMotion) else {}
+    """The settle gate's width, in the phase convention the robot plays.
+
+    A data motion states its own `settle_ramp`; the analytic ones use the default 0.04. Both are
+    rescaled by the same 0.7 as the threshold, so the pull-back keeps its wall-clock duration.
+    """
+    return {"ramp": mo.settle_ramp_phase}
 
 
 def make_expressive_rl_cfg(motion: str) -> RslRlOnPolicyRunnerCfg:

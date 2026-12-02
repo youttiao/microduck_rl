@@ -41,7 +41,7 @@ def _home(jn):
 
 
 def _phi(mo, n=None):
-    n = n or int(mo.period * 200) + 1
+    n = n or int(mo.phase_period * 200) + 1     # the grid is in CONTENT time, not phase time
     return torch.linspace(0.0, 1.0, n, dtype=torch.float64)
 
 
@@ -59,7 +59,7 @@ def test_starts_and_ends_still_at_stand(name):
     phi = _phi(mo)
     r, d = reference(mo, phi).numpy(), reference_rate(mo, phi).numpy()
     assert np.abs(r[0]).max() < 1e-6 and np.abs(d[0]).max() < 1e-6
-    late = phi.numpy() >= mo.settle_from - 0.005
+    late = phi.numpy() >= mo.settle_phase
     assert late.sum() > 10
     assert np.abs(r[late]).max() < 1e-6 and np.abs(d[late]).max() < 1e-6
     assert 0.95 <= mo.settle_from < 0.99
@@ -91,7 +91,7 @@ def test_rates_are_the_derivative_of_the_values(name):
     mo = get_motion(name)
     phi = _phi(mo, 20001)
     r, d = reference(mo, phi).numpy(), reference_rate(mo, phi).numpy()
-    num = np.gradient(r, phi.numpy() * mo.period, axis=0)
+    num = np.gradient(r, phi.numpy() * mo.phase_period, axis=0)
     for ch in ("roll", "pitch", "yaw", "dz", "head_yaw", "head_pitch", "head_roll"):
         if np.abs(d[:, CH[ch]]).max() < 1e-9:
             continue
@@ -118,7 +118,7 @@ def test_env_cfg_dance_terms(name):
     cfg = make_microduck_expressive_env_cfg(name)
     assert cfg.episode_length_s == mo.period
     tw = cfg.commands["twist"]
-    assert tw.period == mo.period and tw.randomize_phase is False
+    assert tw.period == mo.phase_period and tw.randomize_phase is False
     assert cfg.events["foot_friction"].params["ranges"] == (1.0, 2.0)
     r = cfg.rewards
     assert osc_channels(mo) == (("roll", "pitch", "yaw", "dz") if mo.v3 else ("roll", "pitch", "dz"))
@@ -128,7 +128,7 @@ def test_env_cfg_dance_terms(name):
     for k in ("feet_drift", "feet_lift", "foot_slip", "neck_dev", "settle_still", "action_overrun"):
         assert r[k].weight < 0, k
     assert r["joint_limit_proximity"].weight > 0
-    assert r["settle_legs"].params["ramp"] == mo.settle_ramp == r["settle_still"].params["ramp"]
+    assert r["settle_legs"].params["ramp"] == mo.settle_ramp_phase == r["settle_still"].params["ramp"]
     assert "ex_reference" not in cfg.observations["actor"].terms
     # r2 (2026-10-30): linear deviation costs on the head joints and the trunk roll (the kernels had no gradient)
     dev = {"neck_dev": (("neck_pitch",), 0.3), "head_dev": (("head_pitch", "head_yaw"), 0.25),
@@ -201,8 +201,8 @@ def test_v3_terms(name):
     assert r["track_trunk_wide"].params["channels"] == ("roll", "pitch", "yaw")
     assert r["track_height_wide"].weight > 0 and r["track_height_wide"].params["std"] >= 2.5 * r["track_height"].params["std"]
     sd = r["settle_legs_dev"]
-    assert sd.weight < 0 and sd.params["settle_from"] == mo.settle_from == r["settle_legs"].params["settle_from"]
-    assert sd.params["ramp"] == mo.settle_ramp and sd.params["free"] > 0
+    assert sd.weight < 0 and sd.params["settle_from"] == mo.settle_phase == r["settle_legs"].params["settle_from"]
+    assert sd.params["ramp"] == mo.settle_ramp_phase and sd.params["free"] > 0
     assert r["joint_overspeed"].params["threshold"] == mo.overspeed >= 7.0
 
 
@@ -218,10 +218,12 @@ def test_v3_reference_is_bigger_and_ends_early(name):
     assert amp(r, "yaw") >= math.radians(10.0)                            # trunk twists (r2: none)
     assert r[:, CH["dz"]].min() <= 5 * r0[:, CH["dz"]].min()             # squash (r2: -2.4 mm)
     assert amp(r, "head_yaw") >= 1.25 * amp(r0, "head_yaw")
-    t = phi.numpy() * mo.period
+    t = phi.numpy() * mo.phase_period
     beat = 60.0 / 110.0
     moving = np.abs(reference_rate(mo, phi).numpy()).max(axis=1) > 1e-6
-    assert t[moving].max() <= 32 * beat + 1e-3                            # nothing moves after beat 32
+    # The table is 50 Hz, so the last row with a nonzero rate can sit up to one row (20 ms)
+    # past the beat; 10 ms is tighter than the table's own resolution.
+    assert t[moving].max() <= 32 * beat + 0.01                              # nothing moves after beat 32
     assert (1.0 - mo.settle_from) * mo.period >= 0.6
     # the bounce bottoms ON the beat: the dz minimum in each slip / sway beat window sits within 30 ms of a beat
     dz = r[:, CH["dz"]]

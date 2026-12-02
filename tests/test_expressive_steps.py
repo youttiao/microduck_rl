@@ -30,7 +30,7 @@ def _home(jn):
 
 
 def _phi(mo, n=None):
-    n = n or int(mo.period * 200) + 1
+    n = n or int(mo.phase_period * 200) + 1     # the grid is in CONTENT time, not phase time
     return torch.linspace(0.0, 1.0, n, dtype=torch.float64)
 
 
@@ -53,7 +53,7 @@ def test_starts_and_ends_still_on_the_stand_footprint():
     phi = _phi(mo)
     r, d, s = reference(mo, phi).numpy(), reference_rate(mo, phi).numpy(), step_reference(mo, phi).numpy()
     assert np.abs(r[0]).max() < 1e-3 and np.abs(d[0]).max() < 1e-2
-    late = phi.numpy() >= mo.settle_from - 0.005
+    late = phi.numpy() >= mo.settle_phase
     assert late.sum() > 10
     assert np.abs(r[late]).max() < 1e-3 and np.abs(d[late]).max() < 1e-2
     for c in ("lf_x", "lf_y", "rf_x", "rf_y", "lf_z", "rf_z"):
@@ -80,7 +80,7 @@ def test_bounds_and_speeds():
 def test_steps_are_clean_single_foot_steps():
     mo = get_motion(NAME)
     phi = _phi(mo, 18251)                                                    # 1 ms
-    t = phi.numpy() * mo.period
+    t = phi.numpy() * mo.phase_period
     s = step_reference(mo, phi).numpy()
     n_steps = 0
     for side in ("l", "r"):
@@ -111,7 +111,7 @@ def test_env_cfg_step_terms(tid):
     prof = TASKS[tid]
     cfg = make_microduck_expressive_env_cfg(NAME, step_profile=prof)
     mo = get_motion(NAME)
-    assert cfg.episode_length_s == mo.period and cfg.commands["twist"].period == mo.period
+    assert cfg.episode_length_s == mo.period and cfg.commands["twist"].period == mo.phase_period
     assert cfg.events["foot_friction"].params["ranges"] == (1.0, 2.0)
     r = cfg.rewards
     for k in ("feet_drift", "feet_lift", "foot_slip", "feet_grounded"):
@@ -144,7 +144,7 @@ def test_step_reward_functions_on_a_fake_state():
     """foot tracking / contact / clearance / unscheduled lift against hand-made measurements."""
     from mjlab_microduck.tasks import mdp as M
     mo = get_motion(NAME)
-    phi = torch.tensor([0.0, 4.6 / 18.25, 5.0 / 18.25])                     # standing, L mid-swing, L landed back
+    phi = torch.tensor([0.0, 4.6 / mo.phase_period, 5.0 / mo.phase_period])   # standing, L mid-swing, L landed back
     ref = step_reference(mo, phi.double()).float()
     disp = torch.stack((ref[:, [SC["lf_x"], SC["lf_y"]]], ref[:, [SC["rf_x"], SC["rf_y"]]]), dim=1).clone()
     clear = ref[:, [SC["lf_z"], SC["rf_z"]]].clone()

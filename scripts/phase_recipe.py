@@ -17,19 +17,24 @@ Three numbers decide whether that works, and they are not the ones a manifest ca
    the phase at `[policy] ground_pick_period` from `robotd.toml` (else the official set's
    `period_s`, else 4.0 in walk mode). ⇒ **The user has to configure it.**
 
-3. **The motion has to fill 70% of the phase.** The reference is sampled as
-   `phi * motion.period / dt`, so a CSV of duration T completes at `phi = T / period`. For the
-   move to finish exactly when the daemon hands back, `period = T / 0.7`. The official set
-   designs it this way: `alpha_ground_pick` has `period_s 4.0` and `duration_s 2.8` — a 2.8 s
-   move inside a 4 s phase, exactly 70%.
+3. **The motion has to fill 70% of the phase.** The reference is sampled at
+   `phi * motion.phase_period / dt`, so a CSV of duration T is used up at `phi = T / P`. For the
+   move to finish exactly when the daemon hands back, the phase period is `P = T / 0.7`. The
+   official set designs it this way: `alpha_ground_pick` has `period_s 4.0` and `duration_s 2.8`
+   — a 2.8 s move inside a 4 s phase, exactly 70%.
+
+   The training env has to use that same P, or the policy learns one phase-to-time mapping and
+   meets another on the robot: the move plays at 70% of its speed and gets cut off at 70% of
+   its content. `tasks/expressive_motions.py` derives it (`Motion.phase_period`), and the
+   settle gate is rescaled with it (`Motion.settle_phase`), so nothing has to be set by hand.
 
 So, for a motion of duration T:
 
-    period            = T / 0.7        <- the training env's `motion.period`
+    period            = T / 0.7        <- the phase period: the training env's command period
     ground_pick_period= T / 0.7        <- what the user puts in robotd.toml
     duration_s        = T               <- what the manifest says (0.7 * period)
     end_phase         = 0.7             <- what the daemon uses regardless
-    settle_from       = ~0.68           <- the legs must be home by 0.70, not 0.982
+    settle_from       = 0.7 * the motion's own   <- the gate, rescaled with the phase
 
     python scripts/phase_recipe.py --task Mjlab-Expressive-Cmu43T01Walk-MicroDuck
     python scripts/phase_recipe.py --csv src/mjlab_microduck/tasks/motion_data/Cmu43T01Walk.csv
@@ -49,7 +54,9 @@ from pathlib import Path
 END_PHASE = 0.7
 
 # The legs have to be home by the time the daemon hands back. The gate's width is
-# `settle_ramp`, so the pull-back starts a little before the hand-back.
+# `settle_ramp`, so the pull-back starts a little before the hand-back. These are what the
+# DATA motions work out to (0.982 x 0.7 = 0.687, with a 0.01-wide gate); the env derives
+# each motion's own pair from the phase, so nothing has to be set by hand.
 SETTLE_FROM = 0.68
 SETTLE_RAMP = 0.02
 
@@ -70,12 +77,27 @@ class Recipe:
     duration_s: float
     """`period_s * end_phase` — what the manifest's `duration_s` says."""
     settle_from: float | None = None
-    """The motion's current settle gate, if we know it."""
+    """The motion's authored settle gate — a fraction of the CONTENT."""
+    settle_ramp: float | None = None
+    """The gate's width, as a fraction of the content."""
     source: str = ""
 
     @property
-    def needs_new_settle_from(self) -> bool:
-        return self.settle_from is not None and self.settle_from > END_PHASE
+    def settle_phase(self) -> float | None:
+        """Where the gate opens, in the phase convention the robot plays (φ of the cycle).
+
+        The gate is rescaled with the phase: the content now fills the first 70% of the
+        cycle, so a gate that opened at 0.98 of the content opens at 0.69 of the cycle —
+        the same wall-clock moment, in the units the robot counts in.
+        """
+        return None if self.settle_from is None else END_PHASE * self.settle_from
+
+    @property
+    def settle_open_by(self) -> float | None:
+        """When the gate is fully open. It has to be before the hand-back."""
+        if self.settle_from is None:
+            return None
+        return END_PHASE * (self.settle_from + (self.settle_ramp or 0.0))
 
     @property
     def period_text(self) -> str:
@@ -132,7 +154,7 @@ def csv_duration(path: Path) -> float:
 
 
 def recipe_for_duration(name: str, duration_s: float, settle_from: float | None = None,
-                        source: str = "") -> Recipe:
+                        settle_ramp: float | None = None, source: str = "") -> Recipe:
     """The recipe for a motion of `duration_s` seconds."""
     period = duration_s / END_PHASE
     return Recipe(
@@ -142,18 +164,29 @@ def recipe_for_duration(name: str, duration_s: float, settle_from: float | None 
         ground_pick_period_s=period,
         duration_s=period * END_PHASE,
         settle_from=settle_from,
+        settle_ramp=settle_ramp,
         source=source,
     )
 
 
 def motion_for_task(task_id: str):
     """The motion a task tracks, or None. Reads the registry, so it needs the full install."""
-    from mjlab_microduck.tasks import expressive_motions as em
-
     match = re.fullmatch(r"Mjlab-Expressive-(.+?)(-Feet)?-MicroDuck", task_id)
     if not match:
         return None
     name = match.group(1)
+    # The from-scratch twin of a motion ("Sassy-Scratch") tracks the SAME motion.
+    for candidate in (name, name.removesuffix("-Scratch")):
+        motion = _lookup_motion(candidate)
+        if motion is not None:
+            return motion
+    return None
+
+
+def _lookup_motion(name: str):
+    """The motion a name refers to, or None."""
+    from mjlab_microduck.tasks import expressive_motions as em
+
     # The stepping motions have their dashes removed in the task id.
     for key, motion in em.STEP_MOTIONS.items():
         if key.replace("-", "") == name:
@@ -180,6 +213,7 @@ def recipe_for_task(task_id: str) -> Recipe | None:
     if motion is None:
         return None
     settle_from = getattr(motion, "settle_from", None)
+    settle_ramp = getattr(motion, "settle_ramp", None)
     file_name = getattr(motion, "file", None)
     if file_name:
         csv_path = Path(em_motion_data()) / file_name
@@ -187,11 +221,17 @@ def recipe_for_task(task_id: str) -> Recipe | None:
         source = str(csv_path)
         registered = float(motion.period)
         if abs(duration - registered) > 1e-6:
-            source += f"  (the CSV is {duration:.3f} s, the registry's period is {registered:.3f} s)"
-        return recipe_for_duration(task_id, duration, settle_from=settle_from, source=source)
+            source += (f"  (the CSV spans {duration:.3f} s, the registry's period is {registered:.3f} s"
+                       " — the registry's number is the one the env trains at, so it is the one used)")
+        # The REGISTRY's period, not the CSV's span: the env trains with `motion.period`, and the
+        # reader has to configure the robot with the period the policy was trained at. A table
+        # whose first row starts at t = dt (so its span is one tick short) must not shift it.
+        duration = registered
+        return recipe_for_duration(task_id, duration, settle_from=settle_from,
+                                   settle_ramp=settle_ramp, source=source)
     source = "analytic reference — its components are in seconds over the period"
     return recipe_for_duration(
-        task_id, float(motion.period), settle_from=settle_from, source=source
+        task_id, float(motion.period), settle_from=settle_from, settle_ramp=settle_ramp, source=source
     )
 
 
@@ -238,13 +278,9 @@ def print_recipe(recipe: Recipe, repo: str | None) -> None:
     print(f"   period:        {recipe.period_s:.6f} s     (the training env's `motion.period`)")
     print(f"   duration_s:    {recipe.duration_s:.3f} s     (period * {END_PHASE})")
     if recipe.settle_from is not None:
-        flag = "TOO LATE" if recipe.needs_new_settle_from else "ok"
-        print(f"   settle_from:   {recipe.settle_from:.3f}      [{flag}]")
-    if recipe.needs_new_settle_from:
-        print(
-            f"   -> the daemon hands back at {END_PHASE}, so the legs have to be home by then: "
-            f"set settle_from={SETTLE_FROM} and settle_ramp={SETTLE_RAMP} on the motion."
-        )
+        print(f"   settle_from:   {recipe.settle_from:.3f} of the content"
+              f"  ->  phase {recipe.settle_phase:.3f}"
+              f"  (fully open at {recipe.settle_open_by:.3f}, the hand-back is {END_PHASE})")
     ok, note = cross_check(recipe)
     print(f"   task list:     {'agrees' if ok else 'DISAGREES'} — {note}")
     print()

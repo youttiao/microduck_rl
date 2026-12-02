@@ -11,7 +11,7 @@ import torch
 import mjlab_microduck.tasks  # noqa: F401  (registry first)
 from mjlab_microduck.robot.microduck_constants import HOME_FRAME, get_ground_pick_spec
 from mjlab_microduck.tasks.expressive_motions import (
-    ALL_MOTIONS, CH, HEAD_JOINTS, MOTIONS, MOTIONS_R2, R2_END_PHI, STAND_HEIGHT, bound, osc_channels, reference,
+    ALL_MOTIONS, CH, END_PHASE, HEAD_JOINTS, MOTIONS, MOTIONS_R2, R2_END_PHI, STAND_HEIGHT, bound, osc_channels, reference,
     reference_rate,
 )
 from mjlab_microduck.tasks.microduck_expressive_env_cfg import (
@@ -62,12 +62,12 @@ def test_reference_starts_and_ends_at_stand_and_is_smooth(name):
     mo = ALL_MOTIONS[name]
     phi, r = _ref(mo)
     assert np.abs(r[0]).max() < 1e-9
-    assert np.abs(r[phi.numpy() >= mo.settle_from]).max() < 1e-9, "every envelope must close before the settle"
+    assert np.abs(r[phi.numpy() >= mo.settle_phase]).max() < 1e-9, "every envelope must close before the settle"
     for c in mo.comps:
         assert c.env[0] < c.env[1] <= c.env[2] < c.env[3] <= mo.settle_from * mo.period, c
     # no jumps at robotd's 50 Hz: per-tick change bounded by the fastest component's slope
     dt = 0.02
-    phi50 = torch.arange(0.0, 1.0, dt / mo.period, dtype=torch.float64)
+    phi50 = torch.arange(0.0, 1.0, dt / mo.phase_period, dtype=torch.float64)
     r50 = reference(mo, phi50).numpy()
     step = np.abs(np.diff(r50, axis=0)).max(axis=0)
     for ch, i in CH.items():
@@ -93,7 +93,7 @@ def test_env_cfg_contract(name):
     cfg = make_microduck_expressive_env_cfg(name)
     assert cfg.episode_length_s == mo.period
     tw = cfg.commands["twist"]
-    assert tw.period == mo.period and tw.randomize_phase is False
+    assert tw.period == mo.phase_period and tw.randomize_phase is False
     assert cfg.events["foot_friction"].params["ranges"] == (1.0, 2.0)
     assert cfg.sim.mujoco.cone == "elliptic" and cfg.sim.mujoco.impratio == 10.0
     # actor obs unchanged: head/body command padding present, no reference leak
@@ -122,7 +122,7 @@ def test_r2_ends_still_at_stand_before_handback(name):
     assert 0.85 <= mo.settle_from <= 0.9
     for c in mo.comps:
         assert c.env[3] <= R2_END_PHI * mo.period + 1e-9, c
-    phi = torch.linspace(R2_END_PHI, 0.999, 200, dtype=torch.float64)
+    phi = torch.linspace(END_PHASE * R2_END_PHI, 0.999, 200, dtype=torch.float64)
     assert np.abs(reference(mo, phi).numpy()).max() < 1e-9
     assert np.abs(reference_rate(mo, phi).numpy()).max() < 1e-6
 

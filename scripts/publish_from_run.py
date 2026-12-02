@@ -218,11 +218,12 @@ def main(argv: list[str] | None = None) -> int:
                 "publishing it. --render-preview would show the truncation in the clip.",
                 file=sys.stderr,
             )
-        if recipe.needs_new_settle_from:
+        if recipe.settle_open_by is not None and recipe.settle_open_by > phase_recipe.END_PHASE + 1e-9:
             print(
-                f"[publish-from-run] WARNING: the motion's settle_from is {recipe.settle_from:g}; "
-                f"the legs have to be home by 0.70, so set settle_from={phase_recipe.SETTLE_FROM} "
-                f"and settle_ramp={phase_recipe.SETTLE_RAMP} and retrain.",
+                f"[publish-from-run] WARNING: the settle gate opens at phase {recipe.settle_phase:.3f} "
+                f"and is only fully open at {recipe.settle_open_by:.3f}, but the daemon hands back "
+                f"at {phase_recipe.END_PHASE}: the legs would not be home yet when the robot takes "
+                "the control back.",
                 file=sys.stderr,
             )
     elif install_class == "b":

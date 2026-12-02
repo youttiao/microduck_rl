@@ -1,8 +1,22 @@
 """Expressive body motions (2026-10-28): smooth phase-indexed references for the Expressive task family.
 
-Each motion is a one-shot of duration T seconds, driven like the ground pick by a phase φ = t / T ∈ [0, 1)
-(command = [cos 2πφ, sin 2πφ, 0]); it starts from and ends in the normal standing pose (every reference channel is 0
-at φ = 0 and back to 0 before φ = 1, leaving a short settle at the end).
+Each motion is a one-shot of duration T seconds, driven like the ground pick by a phase (command =
+[cos 2πφ, sin 2πφ, 0]); it starts from and ends in the normal standing pose (every reference channel is 0
+at φ = 0 and back to 0 before the settle, which is at the end).
+
+**The phase the policy sees is the ROBOT's phase.** The daemon drives it at `[policy] ground_pick_period`
+and hands the policy back at φ = 0.7 — there is no config key for the hand-back
+(`robotd-params`' `DEFAULT_GROUND_PICK_END_PHASE`; upstream's own `scripts/infer_policy.py` stops at
+`new_phase >= 0.7`). So:
+
+* the phase period is P = T / 0.7, not T — with P, the phase reaches 0.7 exactly when the move is over;
+* the motion's CONTENT is laid out over the first 70% of the phase (`t = φ · P`), so the whole move
+  fits in the window the robot plays and the last 30% of the phase is empty;
+* everything that used to be a fraction of the cycle — the settle gate's threshold and width — is
+  rescaled by the same 0.7, which keeps every motion's wall-clock timing exactly as it was.
+
+Training and the robot then agree on the phase at every wall-clock instant, which is the whole point:
+the policy has to see the same φ at the same moment on the robot as it did in training.
 
 Reference channels (REF_CHANNELS, offsets from the standing pose):
     roll, pitch      trunk orientation (ZYX Euler of trunk_base, rad). pitch > 0 = nose DOWN (bow), < 0 = chest out.
@@ -36,6 +50,12 @@ HEAD_JOINTS = ("neck_pitch", "head_pitch", "head_yaw", "head_roll")
 # ~2 mm under the weight (measured in the env, 2026-10-28), so the zero of the dz channel is the settled stand.
 STAND_HEIGHT = 0.1152
 
+#: Where the daemon hands a phase policy back. `robotd-params`' DEFAULT_GROUND_PICK_END_PHASE;
+#: upstream's own rehearsal script stops at `new_phase >= 0.7`; the official policy set's
+#: `alpha_ground_pick` is a 2.8 s move inside a 4 s phase — exactly 70%. There is no config key
+#: for it, so it is 0.7, always.
+END_PHASE = 0.7
+
 
 @dataclass(frozen=True)
 class Comp:
@@ -49,11 +69,33 @@ class Comp:
 @dataclass(frozen=True)
 class Motion:
     name: str
-    period: float                       # T (s)
+    period: float                       # T (s) — the CONTENT's own duration
     comps: tuple
     note: str = ""
-    settle_from: float = 0.88           # φ from which the legs are pulled back to HOME
+    settle_from: float = 0.88           # fraction of the content at which the legs are pulled back to HOME
+    settle_ramp: float = 0.04           # width of that gate, as a fraction of the content
     extra: dict = field(default_factory=dict)
+
+    @property
+    def phase_period(self) -> float:
+        """P = T / 0.7 — the phase period, which is what the ROBOT is configured with.
+
+        The daemon advances the phase by `dt / ground_pick_period` and hands the policy back at
+        φ = 0.7, so the move has to fit in the first 70% of the cycle and still take T seconds.
+        That is P = T / 0.7, and the training env has to use the same number: the policy has to
+        see the same φ at the same wall-clock instant in training as it will on the robot.
+        """
+        return self.period / END_PHASE
+
+    @property
+    def settle_phase(self) -> float:
+        """Where the settle gate opens, in the phase convention the robot plays (φ of the cycle)."""
+        return END_PHASE * self.settle_from
+
+    @property
+    def settle_ramp_phase(self) -> float:
+        """The gate's width in the same convention — its wall-clock duration is unchanged."""
+        return END_PHASE * self.settle_ramp
 
 
 def _E(t: torch.Tensor, t0, t1, t2, t3) -> torch.Tensor:
@@ -66,7 +108,7 @@ def reference(motion: Motion, phi: torch.Tensor) -> torch.Tensor:
     """(N,) phase -> (N, 8) reference offsets in REF_CHANNELS order."""
     if isinstance(motion, DataMotion):
         return _data_interp(motion, phi, 0)
-    t = phi * motion.period
+    t = phi * motion.phase_period
     out = torch.zeros(phi.shape[0], len(REF_CHANNELS), device=phi.device, dtype=phi.dtype)
     for c in motion.comps:
         e = _E(t, *c.env)
@@ -239,7 +281,7 @@ def reference_rate(motion: Motion, phi: torch.Tensor, h: float = 0.002) -> torch
     (a data motion interpolates its stored analytic rates)."""
     if isinstance(motion, DataMotion):
         return _data_interp(motion, phi, 1)
-    dphi = h / motion.period
+    dphi = h / motion.phase_period
     return (reference(motion, phi + dphi) - reference(motion, phi - dphi)) / (2.0 * h)
 
 
@@ -272,14 +314,35 @@ class DataMotion:
     file: str                           # CSV in motion_data/
     trunk_scale: float = 1.0            # scales roll / pitch / yaw / dz (head channels untouched)
     note: str = ""
-    settle_from: float = 0.982          # φ from which the legs are pulled back to HOME (stand reached at 17.80 s = φ 0.975)
-    settle_ramp: float = 0.01           # φ width of the settle gate (0.18 s at 18.25 s)
+    settle_from: float = 0.982          # fraction of the content at which the legs are pulled back to HOME
+    settle_ramp: float = 0.01           # width of that gate, as a fraction of the content (0.18 s at 18.25 s)
     rate_channels: tuple = ("roll", "pitch", "dz")   # trunk channels velocity-tracked
     comps: tuple = ()                   # no envelope components
     # v3 (2026-10-30, LEDGER "Tremendous v3"): bigger / more dynamic dance. None / defaults = the 1029 / r2 behaviour.
     hip_roll_range: float | None = None # training robot's hip roll range (+-rad); None = the export's +-0.384
     overspeed: float = 5.0              # joint_overspeed threshold (rad/s)
     v3: bool = False                    # trunk yaw in the wide kernel + yaw dev cost, wide dz kernel, linear settle cost
+
+    @property
+    def phase_period(self) -> float:
+        """P = T / 0.7 — the phase period, which is what the ROBOT is configured with.
+
+        The daemon advances the phase by `dt / ground_pick_period` and hands the policy back at
+        φ = 0.7, so the move has to fit in the first 70% of the cycle and still take T seconds.
+        That is P = T / 0.7, and the training env has to use the same number: the policy has to
+        see the same φ at the same wall-clock instant in training as it will on the robot.
+        """
+        return self.period / END_PHASE
+
+    @property
+    def settle_phase(self) -> float:
+        """Where the settle gate opens, in the phase convention the robot plays (φ of the cycle)."""
+        return END_PHASE * self.settle_from
+
+    @property
+    def settle_ramp_phase(self) -> float:
+        """The gate's width in the same convention — its wall-clock duration is unchanged."""
+        return END_PHASE * self.settle_ramp
 
 
 _DATA_CACHE: dict = {}
@@ -301,7 +364,7 @@ def _data_table(motion: DataMotion, device, dtype):
 def _data_interp(motion: DataMotion, phi: torch.Tensor, which: int) -> torch.Tensor:
     dt, *tabs = _data_table(motion, phi.device, phi.dtype)
     tab = tabs[which]
-    x = torch.clamp(phi * motion.period / dt, 0.0, tab.shape[0] - 1.0)
+    x = torch.clamp(phi * motion.phase_period / dt, 0.0, tab.shape[0] - 1.0)
     i0 = torch.clamp(x.floor().long(), max=tab.shape[0] - 2)
     w = (x - i0.to(x.dtype)).unsqueeze(-1)
     return tab[i0] * (1.0 - w) + tab[i0 + 1] * w
@@ -371,7 +434,7 @@ def _step_table(motion: StepMotion, device, dtype):
 def step_reference(motion: StepMotion, phi: torch.Tensor) -> torch.Tensor:
     """(N,) phase -> (N, 12) step channels (STEP_COLS order; xy as displacements from φ = 0, contact in [0, 1])."""
     dt, tab = _step_table(motion, phi.device, phi.dtype)
-    x = torch.clamp(phi * motion.period / dt, 0.0, tab.shape[0] - 1.0)
+    x = torch.clamp(phi * motion.phase_period / dt, 0.0, tab.shape[0] - 1.0)
     i0 = torch.clamp(x.floor().long(), max=tab.shape[0] - 2)
     w = (x - i0.to(x.dtype)).unsqueeze(-1)
     return tab[i0] * (1.0 - w) + tab[i0 + 1] * w
