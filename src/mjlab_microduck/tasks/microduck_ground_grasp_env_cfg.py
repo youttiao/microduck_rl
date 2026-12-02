@@ -52,6 +52,7 @@ APPROACH_START, HOVER_AT, DOWN_AT = 0.05, 0.20, 0.29
 HOVER_HEIGHT = 0.06        # the last 6 cm of the approach are vertical
 HELD_FROM = 0.40           # grasp_held pays from here (mouth closed + a little lift time)
 RETURN_START, RETURN_END = 0.40, 0.62   # stand-up gates (robotd hands over at 0.70)
+assert RETURN_END < 0.7, "le duck doit être debout avant que le daemon ne reprenne la main"
 
 # ── Object placement (robot yaw frame) ────────────────────────────────────────
 # Static pose study (notes/ground-grasp/poses): at a 60° beak pitch the lips land 9-13 cm in front of the feet.

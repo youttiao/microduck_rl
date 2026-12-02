@@ -6262,6 +6262,9 @@ SPIN_RATE_MAX = 3.0
 SPIN_ACCEL_END = 0.125
 SPIN_HOLD_END = 0.525
 SPIN_BRAKE_END = 0.650
+# Le daemon rend la main à φ = 0.7 (`robotd-params`' DEFAULT_GROUND_PICK_END_PHASE) : le spin
+# doit être freiné ET le duck debout avant — le freinage finit à 0.65 ✓.
+assert SPIN_BRAKE_END < 0.7, "le spin doit être fini avant que le daemon ne reprenne la main"
 
 
 def spin_rate_by_phase(

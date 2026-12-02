@@ -47,10 +47,13 @@ ENTRY_VELOCITY_X   = (0.2, 0.5)  # m/s : le robot arrive en roulant
 #   remontée     [HOLD_END, RISE_END]    = 0.10*5 = 0.5 s  (se lever)
 #   haut/debout  [RISE_END, 1.0]         = 0.40*5 = 2.0 s  (repos debout)
 # NB: la période DOIT matcher --ground-pick-period au déploiement (5.0).
+# NB: le daemon rend la main à φ = 0.7 (`robotd-params`' DEFAULT_GROUND_PICK_END_PHASE) :
+# le duck doit être DEBOUT avant — RISE_END = 0.60 ✓.
 CROUCH_PERIOD = 5.0
 DESCENT_END   = 0.10
 HOLD_END      = 0.50
 RISE_END      = 0.60
+assert RISE_END < 0.7, "le crouch doit être fini avant que le daemon ne reprenne la main"
 
 # Pose ACCROUPI cible (rad, par NOM d'articulation) — composée dans
 # scripts/crouch_pose_editor.py. La reward interpole DEBOUT(HOME) <-> cette pose

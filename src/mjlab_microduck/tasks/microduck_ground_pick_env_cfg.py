@@ -97,18 +97,32 @@ from mjlab_microduck.tasks.symmetry import PpoWithSymmetryCfg, SYMMETRY_CFG
 # Au lieu de la pondération sinusoïdale (qui couple descente/palier/remontée),
 # on gate les rewards par un profil à 4 segments : descente et remontée LENTES,
 # palier bas COURT, repos debout long.
-# Durées à GP_PERIOD = 4 s :
+#
+# ⚠️ LA FENÊTRE DU RUNTIME : le daemon rend la main à φ = 0.7 (`robotd-params`'s
+# DEFAULT_GROUND_PICK_END_PHASE) — il n'y a pas de clé de config pour ça. Tout le pick doit
+# donc être fini (le canard DEBOUT) AVANT 0.7 : sinon le daemon coupe la remontée en plein
+# milieu et le robot reste accroupi en position de pick. L'ancien profil remplissait les
+# 100% de la phase (RISE_END = 0.80) — c'est le bug.
+#
+# Le contenu occupe donc les 70% premiers de la phase, et la période reste celle que le
+# daemon utilise par défaut en mode marche (4.0 s — la même que l'alpha_ground_pick
+# officiel : period 4.0 × duration 2.8 = 70%). Le cycle complet faisait 4.0 s :
 #   descente   [0, DESCENT_END)        1.5 s  transition STAND->bas
 #   palier bas [DESCENT_END, HOLD_END) 0.2 s  effleure (court)
 #   remontée   [HOLD_END, RISE_END)    1.5 s  transition bas->STAND
 #   repos      [RISE_END, 1)           0.8 s  debout
-# ⚠️ RISE_END=0.80 > coupure φ=0.7 du script infer_policy : la remontée n'est
-# complète que si le slot joue jusqu'à φ~1.0 (toute la période). Vérifier la
-# fenêtre réelle du runtime.  ⚠️ --ground-pick-period au déploiement = 4.0.
+# chaque segment est raccourci de 30% pour tenir dans la fenêtre :
+#   descente   [0, DESCENT_END)        1.05 s  transition STAND->bas
+#   palier bas [DESCENT_END, HOLD_END) 0.14 s  effleure (court)
+#   remontée   [HOLD_END, RISE_END)    1.05 s  transition bas->STAND
+#   repos      [RISE_END, 1)           0.56 s  debout
 GP_PERIOD    = 4.0
-DESCENT_END  = 0.375
-HOLD_END     = 0.425
-RISE_END     = 0.80
+END_PHASE    = 0.7                                  # la fenêtre du daemon
+_DESCENT_S, _HOLD_S, _RISE_S = 1.05, 0.14, 1.05    # secondes de CONTENU
+DESCENT_END  = _DESCENT_S / GP_PERIOD                            # 0.2625
+HOLD_END     = (_DESCENT_S + _HOLD_S) / GP_PERIOD               # 0.2975
+RISE_END     = (_DESCENT_S + _HOLD_S + _RISE_S) / GP_PERIOD     # 0.56  (debout avant 0.7)
+assert RISE_END < END_PHASE, "le pick doit être fini avant que le daemon ne reprenne la main"
 
 
 def make_microduck_ground_pick_env_cfg(play: bool = False, rough: bool = False) -> ManagerBasedRlEnvCfg:
