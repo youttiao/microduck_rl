@@ -305,6 +305,103 @@ def test_a_run_directory_is_published_without_wandb(tmp_path, monkeypatch):
     assert (tmp_path / "publish-cmu43-walk" / "README.md").is_file()
 
 
+def _write_env_yaml(run_dir: Path, period: float) -> None:
+    """The training config a run directory carries: the phase period the policy trained at."""
+    env_yaml = run_dir / "params" / "env.yaml"
+    env_yaml.parent.mkdir(parents=True, exist_ok=True)
+    env_yaml.write_text(f"commands:\n  twist:\n    period: {period}\n")
+
+
+def test_the_manifest_records_the_period_the_policy_was_trained_at(tmp_path, monkeypatch):
+    """The install period and the training period are two different facts, and only the first
+    one used to be recorded. The daemon does not validate the number it is given, so a policy
+    trained at the wrong rate looks exactly like one that works — the mismatch has to travel
+    with the policy, in the manifest, where the installer can see it."""
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    _write_env_yaml(run_dir, 9.42)
+    monkeypatch.chdir(tmp_path)
+    assert run(PublishConfig(
+        repo="u/microduck-cmu43-walk",
+        kind="episodic",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457142857142858,
+        dry_run=True,
+    )) == 0
+
+    staged = tmp_path / "publish-cmu43-walk"
+    written = json.loads((staged / "manifest.json").read_text())
+    assert written["training"]["trained_period_s"] == pytest.approx(9.42)
+    assert written["command"]["period_s"] == pytest.approx(13.457142857142858)
+
+    # and the README says what the difference means, because that is what a visitor reads.
+    readme = (staged / "README.md").read_text()
+    assert "trained_period_s" in readme
+    assert "70%" in readme
+
+
+def test_the_manifest_leaves_the_trained_period_out_when_the_run_does_not_say(tmp_path, monkeypatch):
+    """A policy published from a bare ONNX has no training config to read — the field is
+    absent, not zero."""
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert run(PublishConfig(
+        repo="u/microduck-cmu43-walk",
+        kind="episodic",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457142857142858,
+        dry_run=True,
+    )) == 0
+
+    written = json.loads((tmp_path / "publish-cmu43-walk" / "manifest.json").read_text())
+    assert "trained_period_s" not in written.get("training", {})
+
+
+def test_the_readme_says_so_when_the_two_periods_agree(tmp_path, monkeypatch):
+    """A policy trained at the rate the robot drives it at is the normal case: no warning."""
+    from mjlab_microduck.publish.cli import PublishConfig, run
+
+    run_dir = _run_dir(tmp_path)
+    _write_env_yaml(run_dir, 13.457142857142858)
+    monkeypatch.chdir(tmp_path)
+    assert run(PublishConfig(
+        repo="u/microduck-cmu43-walk",
+        kind="episodic",
+        from_run_dir=str(run_dir),
+        encoding="phase",
+        period_s=13.457142857142858,
+        dry_run=True,
+    )) == 0
+
+    readme = (tmp_path / "publish-cmu43-walk" / "README.md").read_text()
+    assert "trained_period_s" in readme
+    assert "does not match" not in readme
+    assert "the rate the policy was trained at" in readme
+
+
+def test_the_trained_period_is_read_from_the_twist_command(tmp_path):
+    """The env config carries other periods (the obs delays, the actuators); only the twist
+    command's one is the phase."""
+    from mjlab_microduck.publish import manifest as m
+
+    run_dir = tmp_path / "run"
+    (run_dir / "params").mkdir(parents=True)
+    (run_dir / "params" / "env.yaml").write_text(
+        "commands:\n"
+        "  twist:\n"
+        "    period: 13.457143\n"
+        "  head:\n"
+        "    period: 99.0\n"
+    )
+    assert m.read_trained_period(run_dir) == pytest.approx(13.457143)
+    assert m.read_trained_period(tmp_path / "nothing") is None
+
+
 def test_the_publisher_refuses_an_install_class_that_contradicts_the_manifest(tmp_path, monkeypatch):
     from mjlab_microduck.publish.cli import PublishConfig, run
 

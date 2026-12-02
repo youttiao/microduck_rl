@@ -13,6 +13,7 @@ CLI can validate an ONNX file without a GPU.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -173,6 +174,48 @@ def git_provenance(repo_root: Path | None = None) -> dict[str, Any]:
     branch = git("rev-parse", "--abbrev-ref", "HEAD")
     status = git("status", "--porcelain", "--untracked-files=no")
     return {"commit": commit, "branch": branch, "dirty": bool(status)}
+
+
+def read_trained_period(run_dir: Path | str) -> float | None:
+    """The phase period a training run was trained with, read out of its `params/env.yaml`.
+
+    A run directory records the env it trained in, and the twist command's period is in it.
+    That number is the rate the policy learned the phase against. The robot is driven at its
+    OWN `ground_pick_period`, so the two have to be the same: if the policy was trained at T
+    and the robot plays it at T / 0.7, the move runs at 70% of its speed and is cut off at 70%
+    of its content.
+
+    The manifest records it as `training.trained_period_s`, so the installer can see the
+    mismatch — the daemon does not validate the number, and a policy that only plays 70% of
+    itself looks exactly like one that works.
+    """
+    env_yaml = Path(run_dir) / "params" / "env.yaml"
+    if not env_yaml.is_file():
+        return None
+    for line in _yaml_block(env_yaml.read_text(encoding="utf-8"), "twist:"):
+        match = re.match(r"\s*period:\s*([0-9.eE+-]+)\s*$", line)
+        if match:
+            return float(match.group(1))
+    return None
+
+
+def _yaml_block(text: str, header: str) -> list[str]:
+    """The lines under `header:` in a YAML dump, up to the next key at the same indent."""
+    lines = text.splitlines()
+    out: list[str] = []
+    inside = False
+    indent = 0
+    for line in lines:
+        stripped = line.strip()
+        if not inside:
+            if stripped == header:
+                inside = True
+                indent = len(line) - len(line.lstrip())
+            continue
+        if stripped and (len(line) - len(line.lstrip())) <= indent:
+            break
+        out.append(line)
+    return out
 
 
 def build_manifest(
@@ -726,6 +769,26 @@ def render_readme(manifest: dict[str, Any], repo_id: str, base_model: str | None
         for key in ("task_id", "repo", "branch", "commit", "run", "checkpoint", "exported", "bundle"):
             if key in training:
                 lines.append(f"- **{key}**: `{training[key]}`")
+        if training.get("trained_period_s") is not None:
+            trained = float(training["trained_period_s"])
+            install = (manifest.get("command") or {}).get("period_s")
+            lines.append(
+                f"- **trained_period_s**: `{trained:g}` — the phase period the policy was trained "
+                f"at, read out of the run's `params/env.yaml`."
+            )
+            if install is not None and abs(float(install) - trained) > 1e-3:
+                lines.append(
+                    f"  - **it does not match this policy's `command.period_s` ({install:g} s)** — the "
+                    f"robot drives the phase at {install:g} s, but the policy learned the phase at "
+                    f"{trained:g} s, so the move runs at "
+                    f"{100.0 * trained / float(install):.0f}% of its speed and the phase it is fed no "
+                    f"longer lines up with the one it was trained on."
+                )
+            elif install is not None:
+                lines.append(
+                    f"  - the same as `command.period_s` ({install:g} s) — the robot drives the phase "
+                    f"at the rate the policy was trained at."
+                )
         if training.get("dirty"):
             lines.append("- exported from a checkout with uncommitted changes")
         if training.get("bundle"):

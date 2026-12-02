@@ -292,6 +292,12 @@ def _resolve_from_run_dir(cfg: PublishConfig, workdir: Path) -> tuple[Path, dict
     training: dict = _training_provenance()
     training["task_id"] = task_id
     training["run"] = run_dir.name
+    # The phase period the run was trained at. It has to match the period the robot is driven
+    # at, or the policy meets a phase it has never seen — and the daemon does not validate the
+    # number, so the fact belongs in the manifest where the installer can see it.
+    trained_period = m.read_trained_period(run_dir)
+    if trained_period is not None:
+        training["trained_period_s"] = round(trained_period, 6)
 
     exported = sorted(run_dir.glob("*.onnx"), key=lambda p: p.stat().st_mtime)
     if exported:

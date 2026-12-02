@@ -54,36 +54,11 @@ phase_recipe = _load_script("phase_recipe")
 # -- what the run directory says ----------------------------------------------------------------
 
 
-def _yaml_block(text: str, header: str) -> list[str]:
-    """The lines under `header:` in a YAML dump, up to the next key at the same indent."""
-    lines = text.splitlines()
-    out: list[str] = []
-    inside = False
-    indent = 0
-    for line in lines:
-        stripped = line.strip()
-        if not inside:
-            if stripped == header:
-                inside = True
-                indent = len(line) - len(line.lstrip())
-            continue
-        if stripped and (len(line) - len(line.lstrip())) <= indent:
-            break
-        out.append(line)
-    return out
-
-
 def trained_period(run_dir: Path) -> float | None:
     """The phase period the run was trained with, read out of `params/env.yaml`."""
-    env_yaml = run_dir / "params" / "env.yaml"
-    if not env_yaml.is_file():
-        return None
-    twist = _yaml_block(env_yaml.read_text(encoding="utf-8"), "twist:")
-    for line in twist:
-        match = re.match(r"\s*period:\s*([0-9.eE+-]+)\s*$", line)
-        if match:
-            return float(match.group(1))
-    return None
+    from mjlab_microduck.publish import manifest as m
+
+    return m.read_trained_period(run_dir)
 
 
 def trained_episode_length(run_dir: Path) -> float | None:
