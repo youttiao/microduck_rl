@@ -72,6 +72,27 @@ def trained_episode_length(run_dir: Path) -> float | None:
     return None
 
 
+def period_mismatch(trained: float, install: float) -> str | None:
+    """What is wrong with publishing a policy trained at `trained` s for a robot driven at
+    `install` s — or None when the two agree.
+
+    The tolerance is a tenth of a percent, RELATIVE: it is the same one the manifest's
+    README and the site use, so the three never disagree about the same policy.
+
+    The two directions are different failures. A robot period faster than the training one
+    truncates the move (the daemon hands back at 70% of the cycle, with the move still in
+    the middle). A robot period slower than the training one ends the move early — but the
+    robot keeps feeding the policy phase samples it has never seen.
+    """
+    if abs(trained - install) <= 0.001 * install:
+        return None
+    if trained < install:
+        return ("the daemon will drive it at a faster phase rate than it was trained at, and "
+                "cut it at 70% of the cycle, so the move will be truncated")
+    return ("the daemon will drive it at a slower phase rate than it was trained at, so the "
+            "move ends early and the policy is fed phase samples it never saw")
+
+
 # -- how the robot will install it ----------------------------------------------------------------
 
 
@@ -184,15 +205,16 @@ def main(argv: list[str] | None = None) -> int:
         if trained is None:
             print("[publish-from-run] could not read the period this run was trained with "
                   "(params/env.yaml); check it yourself")
-        elif abs(trained - period) > 1e-3:
-            print(
-                f"[publish-from-run] WARNING: this run was trained with a period of {trained:g} s, "
-                f"not {period:g} s. The daemon will drive it at {period:g} s and cut it at 70% of "
-                "the cycle, so the move will be truncated. Retrain the task with the motion's "
-                f"period set to {recipe.period_s:.6f} (see scripts/phase_recipe.py) before "
-                "publishing it. --render-preview would show the truncation in the clip.",
-                file=sys.stderr,
-            )
+        else:
+            wrong = period_mismatch(trained, period)
+            if wrong:
+                print(
+                    f"[publish-from-run] WARNING: this run was trained with a period of "
+                    f"{trained:g} s, not {period:g} s — {wrong}. Retrain the task with the "
+                    f"motion's period set to {recipe.period_s:.6f} (see scripts/phase_recipe.py) "
+                    "before publishing it. --render-preview would show the truncation in the clip.",
+                    file=sys.stderr,
+                )
         if recipe.settle_open_by is not None and recipe.settle_open_by > phase_recipe.END_PHASE + 1e-9:
             print(
                 f"[publish-from-run] WARNING: the settle gate opens at phase {recipe.settle_phase:.3f} "
