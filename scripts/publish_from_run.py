@@ -95,6 +95,16 @@ def period_mismatch(trained: float, install: float) -> str | None:
 
 # -- how the robot will install it ----------------------------------------------------------------
 
+#: The prose the published XL330 flamingo writes into ``command.twist``. The twist
+#: slots carry a posture FLAG and a stance SIDE, not a velocity, so the default
+#: "unused (zeros)" would tell the reader nothing. The HD-1910 twin has to say
+#: the same thing about the same slots, or the two manifests of one policy read
+#: differently.
+FLAMINGO_TWIST_HELP = (
+    "flag: 0 = stand on two feet (HOME), 1 = stand on one foot; "
+    "side: +1 = right foot down, -1 = left foot down, 0 while flag = 0; unused (0)"
+)
+
 
 def classify_task(task_id: str) -> tuple[str, dict]:
     """(install class, the facts the manifest needs) for a task, read from its env config."""
@@ -109,6 +119,15 @@ def classify_task(task_id: str) -> tuple[str, dict]:
     if twist is not None and getattr(twist, "period", None) is not None:
         facts["period"] = float(twist.period)
         return "c", facts
+    if getattr(twist, "flamingo_prob", None) is not None:
+        # The flamingo cycle: the command is a posture flag and a stance side, and
+        # the policy holds the posture until the flag drops -- it is not a one-shot
+        # skill with a length of its own. The published XL330 twin is a PERPETUAL
+        # policy in the `walk` slot with a constant command (install class b), so
+        # the HD-1910 twin has to have exactly that shape: a policy published as
+        # episodic would be a different policy on the robot.
+        facts["held_pose"] = True
+        return "b", facts
     class_name = getattr(getattr(twist, "class_type", None), "__name__", "")
     if "SitStand" in class_name:
         return "s", facts
@@ -140,6 +159,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--slot", default=None, help="for a gait: walk, stand, ...")
     parser.add_argument("--duration-s", type=float, default=None, help="how long a one-shot runs")
     parser.add_argument("--period-s", type=float, default=None, help="override the phase period")
+    parser.add_argument("--twist-help", default=None,
+                        help="prose for the manifest's command.twist when the slots mean "
+                             "something (the flamingo's are [flag, side, 0])")
+    parser.add_argument("--install-class", default=None, choices=["a", "b", "c", "s"],
+                        help="assert which install route this policy takes (a = one-shot skill, "
+                             "b = gait slot, c = phase slot, s = posture-flag slot); the "
+                             "publisher computes it and refuses to publish when they disagree")
     parser.add_argument("--video", default=None, help="an MP4 of the policy running")
     parser.add_argument("--preview", default=None,
                         help="the canonical preview clip (uploaded as media/preview.mp4)")
@@ -193,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=args.dry_run,
         private=not args.no_private,
         force=args.force,
+        install_class=args.install_class,
+        twist_help=args.twist_help or (FLAMINGO_TWIST_HELP if facts.get("held_pose") else None),
     )
 
     if install_class == "c":
@@ -245,8 +273,12 @@ def main(argv: list[str] | None = None) -> int:
     elif install_class == "b":
         slot = args.slot or ("stand" if "VelStand" in task_id else "walk")
         config = dataclasses.replace(config, kind="perpetual", slot=slot)
-        print(f"[publish-from-run] a gait: it goes into the `{slot}` slot and is driven by the "
-              "live twist")
+        if facts.get("held_pose"):
+            print(f"[publish-from-run] a held pose: it goes into the `{slot}` slot and holds the "
+                  "posture the twist asks for until the flag drops")
+        else:
+            print(f"[publish-from-run] a gait: it goes into the `{slot}` slot and is driven by the "
+                  "live twist")
     elif install_class == "s":
         config = dataclasses.replace(config, kind="scripted", encoding="posture_flag")
         print("[publish-from-run] a posture-flag policy: it goes into the `sitstand` slot")

@@ -480,12 +480,20 @@ def _sim_root(cfg: PublishConfig) -> Path:
 def _render_command(sim_root: Path) -> list[str]:
     """How to run the renderer."""
     script = sim_root / "scripts" / "render_policy.py"
-    console = sim_root / ".venv" / "bin" / "render-policy"
-    if console.is_file():
-        return [str(console)]
-    venv_python = sim_root / ".venv" / "bin" / "python"
-    if venv_python.is_file():
-        return [str(venv_python), str(script)]
+    # A console script, when the environment has one: it takes the arguments itself.
+    for console in (
+        sim_root / ".venv" / "bin" / "render-policy",
+        sim_root / ".venv" / "Scripts" / "render-policy.exe",
+    ):
+        if console.is_file():
+            return [str(console)]
+    # Otherwise the environment's own python runs the script.
+    for venv_python in (
+        sim_root / ".venv" / "bin" / "python",
+        sim_root / ".venv" / "Scripts" / "python.exe",
+    ):
+        if venv_python.is_file():
+            return [str(venv_python), str(script)]
     # No environment yet: let uv make one, from the project's own lock.
     return ["uv", "run", "--project", str(sim_root), "python", str(script)]
 
