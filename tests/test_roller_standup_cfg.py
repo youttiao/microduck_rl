@@ -122,15 +122,20 @@ def test_task_is_registered():
 def test_joint_indices_match_actual_roller_model():
     """Verrou : les roues passives sont intercalées dans l'ordre des joints.
 
-    Réutiliser les indices du standup ([0-4, 9-13]) donnerait des récompenses
-    qui pointent sur des roues. Ce test compile le vrai MjSpec du robot rollers
-    et vérifie les noms aux indices utilisés. Pur CPU, pas de sim.
+    Les récompenses de pose indexent l'ESPACE SERVO — les 14 joints actionnés,
+    sans les roues (`mdp._servo_joint_pos` → `find_joints(r"^(?!passive_).*")`).
+    Y passer les indices de l'espace entité (14/15) sort du tableau : c'est
+    l'assert device-side de Warp qui a tué le premier smoke (2026-12-05).
+
+    Ce test compile le vrai MjSpec du robot rollers et vérifie les noms aux
+    indices utilisés, dans l'espace où ils sont consommés. Pur CPU, pas de sim.
     """
     import mujoco
 
     from mjlab_microduck.robot.microduck_constants import get_walk_rollers_spec
     from mjlab_microduck.tasks.microduck_roller_standup_env_cfg import (
         _LEG_JOINTS,
+        _LEG_JOINTS_ENTITY,
         _NECK_JOINTS,
         _WHEEL_JOINTS,
     )
@@ -141,11 +146,17 @@ def test_joint_indices_match_actual_roller_model():
         for j in range(model.njnt)
         if model.jnt_type[j] != mujoco.mjtJoint.mjJNT_FREE
     ]
-
-    assert [articulated[i] for i in _LEG_JOINTS] == [
+    # L'espace servo : les joints actionnés, dans l'ordre de l'entité, sans les roues.
+    servo = [name for name in articulated if not name.startswith("passive_")]
+    legs = [
         "left_hip_yaw", "left_hip_roll", "left_hip_pitch", "left_knee", "left_ankle",
         "right_hip_yaw", "right_hip_roll", "right_hip_pitch", "right_knee", "right_ankle",
     ]
+
+    # Ce que les récompenses indexent réellement.
+    assert [servo[i] for i in _LEG_JOINTS] == legs
+    # La même famille, dans l'espace du modèle (roues intercalées).
+    assert [articulated[i] for i in _LEG_JOINTS_ENTITY] == legs
     assert [articulated[i] for i in _NECK_JOINTS] == [
         "neck_pitch", "head_pitch", "head_yaw", "head_roll",
     ]
@@ -153,7 +164,9 @@ def test_joint_indices_match_actual_roller_model():
         "passive_LF_wheel", "passive_LR_wheel", "passive_RF_wheel", "passive_RR_wheel",
     ]
     # Aucun recouvrement, et les trois listes couvrent tous les joints.
-    assert len(set(_LEG_JOINTS) | set(_NECK_JOINTS) | set(_WHEEL_JOINTS)) == len(articulated)
+    assert len(set(_LEG_JOINTS_ENTITY) | set(_NECK_JOINTS) | set(_WHEEL_JOINTS)) == len(articulated)
+    # Et les indices servo sont dans le tableau servo.
+    assert max(_LEG_JOINTS) < len(servo)
 
 
 def test_recovery_rewards_present_with_expected_weights():

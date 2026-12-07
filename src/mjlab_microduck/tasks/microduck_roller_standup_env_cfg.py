@@ -99,14 +99,25 @@ def _resolve_play_face_up():
 #   7-10  neck_pitch, head_pitch, head_yaw, head_roll
 #   11-15 right_hip_yaw, right_hip_roll, right_hip_pitch, right_knee, right_ankle
 #   16-17 passive_RF_wheel, passive_RR_wheel
-# Le standup utilise [0-4, 9-13] / [5-8] : ce sont les indices du modèle SANS
-# roues, ils ne valent PAS ici. Verrouillé par tests/test_roller_standup_cfg.py.
+#
+# DEUX espaces d'indices, et les récompenses de pose n'utilisent PAS celui du
+# modèle :
+#   * espace ENTITÉ : les 18 joints du MJCF, roues passives intercalées ;
+#   * espace SERVO  : les 14 joints ACTIONNÉS, dans l'ordre de l'entité mais
+#     sans les roues (`mdp._servo_joint_pos` → `find_joints(r"^(?!passive_).*")`).
+# Les récompenses indexent l'espace SERVO : y passer les indices d'entité
+# 14/15 sort d'un tableau à 14 colonnes → Warp device-side assert, et c'est ce
+# qui a tué le premier smoke de cette tâche (2026-12-05, log
+# logs/night/20261205-0042_005_*.smoke.log). Les jambes sont donc [0-4, 9-13]
+# en espace SERVO — les mêmes indices que le standup, puisque le standup n'a
+# pas de roues. Verrouillé par tests/test_roller_standup_cfg.py.
 #
 # Seul _LEG_JOINTS est consommé (par les récompenses de pose). _NECK_JOINTS et
 # _WHEEL_JOINTS servent à la documentation et au test d'indices : le cou est
 # résolu par NOM (neck_joint_pos_l2 appelle find_joints(r".*(neck|head).*") à
 # chaque pas) et les roues par la regex ^passive_.*.
-_LEG_JOINTS   = [0, 1, 2, 3, 4, 11, 12, 13, 14, 15]
+_LEG_JOINTS        = [0, 1, 2, 3, 4, 9, 10, 11, 12, 13]  # espace SERVO (consommé)
+_LEG_JOINTS_ENTITY = [0, 1, 2, 3, 4, 11, 12, 13, 14, 15]  # espace ENTITÉ (documentation)
 _NECK_JOINTS  = [7, 8, 9, 10]
 _WHEEL_JOINTS = [5, 6, 16, 17]
 

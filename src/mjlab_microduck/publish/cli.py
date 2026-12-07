@@ -118,6 +118,13 @@ class PublishConfig:
     """The policy's own output scale, if it wants one. Default: the gait's."""
     entry_pose: str = "standing"
     """The pose the policy expects to start from."""
+    servos: str | None = None
+    """Which servo the policy was trained against: `xl330` (the original) or
+    `hd1910` (the Feetech). The same duck body carries both, and a policy
+    learned on one does not transfer to the other, so the manifest has to say
+    which one it is for. Left unset, it is read off the task id (a
+    `-HD1910` suffix means the HD-1910); say it explicitly if the task id does
+    not carry the answer."""
     twist_help: str | None = None
     """Prose for `command.twist` when the slots mean something (flamingo: '[flag, side, 0]')."""
 
@@ -242,6 +249,23 @@ def _latest_checkpoint(run_dir: Path, not_after: float | None = None) -> tuple[P
         return None
     iteration, path = max(found, key=lambda item: item[0])
     return path, iteration
+
+
+def _servos_for(explicit: str | None, task_id: str | None) -> str:
+    """Which servo the manifest should say this policy is for.
+
+    An explicit `--servos` wins. Otherwise the task id carries the answer: the
+    HD-1910 twins are the tasks with a `-HD1910` suffix, and everything else is
+    the XL330 the duck shipped with. A task id that says neither (a policy
+    exported from an ONNX someone else trained) falls back to the default
+    rather than guessing — and the publisher can still be told.
+    """
+    if explicit:
+        return explicit
+    text = (task_id or "").upper()
+    if text.endswith("-HD1910") or "-HD1910" in text:
+        return "hd1910"
+    return m.DEFAULT_SERVOS
 
 
 def _task_id_for_run_dir(run_dir: Path) -> str | None:
@@ -486,7 +510,7 @@ def _render_preview(
     render_dir = workdir / "render" / (cfg.name or "policy")
     (render_dir / "params").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(onnx_path, render_dir / m.POLICY_FILE)
-    (render_dir / "manifest.json").write_text(m.dump_manifest(manifest))
+    (render_dir / "manifest.json").write_text(m.dump_manifest(manifest), encoding="utf-8")
     if cfg.from_run_dir:
         env_yaml = Path(cfg.from_run_dir) / "params" / "env.yaml"
         if env_yaml.is_file():
@@ -607,6 +631,7 @@ def run(cfg: PublishConfig) -> int:
             encoding=cfg.encoding,
             period_s=cfg.period_s,
             end_phase=cfg.end_phase,
+            servos=_servos_for(cfg.servos, training.get("task_id")),
         )
         m.validate_manifest(manifest)
 
@@ -636,9 +661,10 @@ def run(cfg: PublishConfig) -> int:
                 # The render is a replay too, and it is the honest one.
                 video = clip
 
-        (staged / "manifest.json").write_text(m.dump_manifest(manifest))
+        (staged / "manifest.json").write_text(m.dump_manifest(manifest), encoding="utf-8")
         _check_manifest_for_the_daemon(staged / "manifest.json", cfg.repo)
-        (staged / "README.md").write_text(m.render_readme(manifest, cfg.repo, cfg.base_model))
+        (staged / "README.md").write_text(
+            m.render_readme(manifest, cfg.repo, cfg.base_model), encoding="utf-8")
         if video is not None:
             shutil.copyfile(video, staged / m.REPLAY_FILE)
         if preview is not None:

@@ -154,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
                              "else the sibling directory)")
     parser.add_argument("--dry-run", action="store_true", help="write the repo locally and stop")
     parser.add_argument("--no-private", action="store_true", help="make the Hub repo public")
+    parser.add_argument("--force", action="store_true",
+                        help="overwrite the policy.onnx an existing repo already carries")
     args = parser.parse_args(argv)
 
     run_dir: Path = args.run_dir
@@ -190,32 +192,49 @@ def main(argv: list[str] | None = None) -> int:
         sim_repo=args.sim_repo,
         dry_run=args.dry_run,
         private=not args.no_private,
+        force=args.force,
     )
 
     if install_class == "c":
         recipe = phase_recipe.recipe_for_task(task_id)
         if recipe is None:
-            print(f"error: no motion found for {task_id}", file=sys.stderr)
-            return 2
-        period = args.period_s if args.period_s is not None else recipe.period_s
-        config = dataclasses.replace(config, encoding="phase", period_s=period)
+            # A scripted class-C task (the ground-pick family): its cycle is defined in the env
+            # config, not by a CSV under motion_data/, so there is no motion to time. The period
+            # the robot has to be driven at is the one the env config trains with, which
+            # `classify_task` already read; `--period-s` still overrides it.
+            period = args.period_s if args.period_s is not None else facts.get("period")
+            if period is None:
+                print(f"error: {task_id} has neither a motion nor a phase period; pass --period-s",
+                      file=sys.stderr)
+                return 2
+            period = float(period)
+            config = dataclasses.replace(config, encoding="phase", period_s=period)
+            print(f"[publish-from-run] a scripted phase motion: its cycle comes from the env "
+                  f"config, so the period is {period:g} s and the daemon hands back at "
+                  f"{phase_recipe.END_PHASE}")
+        else:
+            period = args.period_s if args.period_s is not None else recipe.period_s
+            config = dataclasses.replace(config, encoding="phase", period_s=period)
+            print(f"[publish-from-run] the move lasts {recipe.motion_duration_s:.3f} s; the daemon "
+                  f"hands back at 0.7, so the period has to be {recipe.period_s:.6f} s")
         trained = trained_period(run_dir)
-        print(f"[publish-from-run] the move lasts {recipe.motion_duration_s:.3f} s; the daemon "
-              f"hands back at 0.7, so the period has to be {recipe.period_s:.6f} s")
         if trained is None:
             print("[publish-from-run] could not read the period this run was trained with "
                   "(params/env.yaml); check it yourself")
         else:
             wrong = period_mismatch(trained, period)
             if wrong:
+                retrain = (f"Retrain the task with the motion's period set to {recipe.period_s:.6f} "
+                           "(see scripts/phase_recipe.py) before publishing it. "
+                           if recipe is not None else "")
                 print(
                     f"[publish-from-run] WARNING: this run was trained with a period of "
-                    f"{trained:g} s, not {period:g} s — {wrong}. Retrain the task with the "
-                    f"motion's period set to {recipe.period_s:.6f} (see scripts/phase_recipe.py) "
-                    "before publishing it. --render-preview would show the truncation in the clip.",
+                    f"{trained:g} s, not {period:g} s — {wrong}. {retrain}"
+                    "--render-preview would show the truncation in the clip.",
                     file=sys.stderr,
                 )
-        if recipe.settle_open_by is not None and recipe.settle_open_by > phase_recipe.END_PHASE + 1e-9:
+        if (recipe is not None and recipe.settle_open_by is not None
+                and recipe.settle_open_by > phase_recipe.END_PHASE + 1e-9):
             print(
                 f"[publish-from-run] WARNING: the settle gate opens at phase {recipe.settle_phase:.3f} "
                 f"and is only fully open at {recipe.settle_open_by:.3f}, but the daemon hands back "

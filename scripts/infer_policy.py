@@ -8,12 +8,21 @@ import math
 import os
 import pickle
 import queue
-import select
 import sys
-import termios
 import threading
 import time
-import tty
+
+# POSIX-only, and only the keyboard reader below needs them. Importing this module
+# has to work on Windows too: the simulator (microduck-sim) loads it to reuse
+# PolicyInference and the daemon's own phase rules. Keyboard control is simply
+# off where these are missing.
+try:
+    import select
+    import termios
+    import tty
+except ImportError:  # pragma: no cover - Windows
+    select = termios = tty = None
+
 import numpy as np
 import mujoco
 import mujoco.viewer
@@ -50,6 +59,27 @@ def load_bam_model(kp_fw: float, vin: float, max_current):
     """Build the BAM M6 model + XL330 voltage-controlled actuator."""
     from bam.model import load_model
     bam_model = load_model(motor_name=BAM_MOTOR_NAME, model=BAM_MODEL)
+    bam_model.actuator.kp = kp_fw
+    bam_model.actuator.vin = vin
+    bam_model.actuator.max_current = max_current if (max_current and max_current > 0) else None
+    return bam_model
+
+
+def load_bam_model_from_json(json_path, kp_fw: float, vin: float, max_current=None):
+    """Build the BAM model from a motor JSON instead of a motor NAME.
+
+    BAM ships the Feetech (STS3215) controller but no parameter set for the
+    HD-1910, so the 1910 M6 profile arrives as a JSON file (the same one the
+    training side uses — `robot/hd1910/1910_m6.json`). Loading it by name would
+    silently give an XL330, and an XL330 model makes a policy trained on the
+    HD-1910 look wrong on screen in a way nobody would read as "wrong servo".
+
+    The JSON is loaded UNCHANGED; `kp_fw` and `vin` are the firmware-side
+    overrides the training side applies on top of it, and they differ per
+    servo (the HD-1910 trains at kp_fw=5, the XL330 at 200).
+    """
+    from bam.model import load_model
+    bam_model = load_model(json_file=str(json_path))
     bam_model.actuator.kp = kp_fw
     bam_model.actuator.vin = vin
     bam_model.actuator.max_current = max_current if (max_current and max_current > 0) else None
@@ -156,7 +186,7 @@ class TerminalInput:
 
     def __init__(self):
         self._queue = queue.Queue()
-        self.enabled = sys.stdin.isatty()
+        self.enabled = bool(termios) and sys.stdin.isatty()
         self._fd = sys.stdin.fileno() if self.enabled else -1
         self._old_attrs = None
         self._stop = threading.Event()

@@ -74,6 +74,22 @@ from .microduck_spin_env_cfg import (
     make_microduck_spin_env_cfg,
     MicroduckSpinRlCfg,
 )
+from .microduck_moonwalk_env_cfg import (
+    make_microduck_moonwalk_env_cfg,
+    MicroduckMoonwalkRlCfg,
+)
+from .microduck_flamingo_env_cfg import (
+    make_microduck_flamingo_env_cfg,
+    MicroduckFlamingoRlCfg,
+)
+from .microduck_flamingo_cycle_env_cfg import (
+    make_microduck_flamingo_cycle_env_cfg,
+    MicroduckFlamingoCycleRlCfg,
+)
+from .microduck_side_roll_env_cfg import (
+    make_microduck_side_roll_env_cfg,
+    MicroduckSideRollRlCfg,
+)
 from .microduck_roulade_env_cfg import (
     make_microduck_roulade_env_cfg,
     MicroduckRouladeRlCfg,
@@ -170,6 +186,50 @@ register_mjlab_task(
     env_cfg=make_microduck_ground_pick_env_cfg(),
     play_env_cfg=make_microduck_ground_pick_env_cfg(play=True),
     rl_cfg=MicroduckGroundPickRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Moonwalk — backward heel-up glide on slick soles. Phase-driven, ONE cycle, so a
+# stock daemon can play it (the hand-back at phi = 0.7 is baked into the timeline).
+register_mjlab_task(
+    task_id="Mjlab-Moonwalk-Flat-MicroDuck",
+    env_cfg=make_microduck_moonwalk_env_cfg(),
+    play_env_cfg=make_microduck_moonwalk_env_cfg(play=True),
+    rl_cfg=MicroduckMoonwalkRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# Flamingo cycle (grafted from origin/flamingo @ 4757d6a) — stand -> one foot (either
+# side) -> stand, controller-driven flag. Hard is the variant the published policy used.
+register_mjlab_task(
+    task_id="Mjlab-FlamingoCycle-Flat-MicroDuck",
+    env_cfg=make_microduck_flamingo_cycle_env_cfg(),
+    play_env_cfg=make_microduck_flamingo_cycle_env_cfg(play=True),
+    rl_cfg=MicroduckFlamingoCycleRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+register_mjlab_task(
+    task_id="Mjlab-FlamingoCycleHard-Flat-MicroDuck",
+    env_cfg=make_microduck_flamingo_cycle_env_cfg(hard=True),
+    play_env_cfg=make_microduck_flamingo_cycle_env_cfg(play=True, hard=True),
+    rl_cfg=MicroduckFlamingoCycleRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+register_mjlab_task(
+    task_id="Mjlab-FlamingoCycleGentle-Flat-MicroDuck",
+    env_cfg=make_microduck_flamingo_cycle_env_cfg(hard=True, gentle=True),
+    play_env_cfg=make_microduck_flamingo_cycle_env_cfg(play=True, hard=True, gentle=True),
+    rl_cfg=MicroduckFlamingoCycleRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# SideRoll (grafted from guang384/microduck_rl side-roll @ e6f76eb) — lateral roll over
+# the shoulder/trunk, land back on the feet. Bilateral double-flip via symmetry mirror-loss.
+register_mjlab_task(
+    task_id="Mjlab-SideRoll-Flat-MicroDuck",
+    env_cfg=make_microduck_side_roll_env_cfg(),
+    play_env_cfg=make_microduck_side_roll_env_cfg(play=True),
+    rl_cfg=MicroduckSideRollRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
@@ -283,6 +343,7 @@ _BACKLASH_TASKS = (
     ("Mjlab-SitStand-Rough-Backlash-MicroDuck", make_microduck_sitstand_env_cfg, {"rough": True}, MicroduckSitStandRlCfg, _BL_GROUNDCONTACT),
     ("Mjlab-GroundPick-Flat-Backlash-MicroDuck", make_microduck_ground_pick_env_cfg, {}, MicroduckGroundPickRlCfg, _BL_GROUNDCONTACT),
     ("Mjlab-GroundPick-Rough-Backlash-MicroDuck", make_microduck_ground_pick_env_cfg, {"rough": True}, MicroduckGroundPickRlCfg, _BL_GROUNDCONTACT),
+    ("Mjlab-Moonwalk-Flat-Backlash-MicroDuck", make_microduck_moonwalk_env_cfg, {}, MicroduckMoonwalkRlCfg, _BL_GROUNDCONTACT),
     ("Mjlab-BallKick-Flat-Backlash-MicroDuck", make_microduck_ball_kick_env_cfg, {}, MicroduckBallKickRlCfg, _BL_GROUNDCONTACT),
     ("Mjlab-Velocity-Flat-Backlash-MicroDuck-Rollers", make_microduck_velocity_rollers_env_cfg, {}, MicroduckRollersRlCfg, _BL_ROLLERS),
     ("Mjlab-Velocity-Swizzle-Backlash-MicroDuck", make_microduck_velocity_swizzle_env_cfg, {}, MicroduckSwizzleRlCfg, _BL_ROLLERS),
@@ -471,3 +532,29 @@ for _name in _EXPRESSIVE_STEP_MOTIONS:
             rl_cfg=_rl,
             runner_cls=MicroduckOnPolicyRunner,
         )
+
+
+# ── HD-1910 (Feetech) servo: the same robot, a different actuator ─────────────
+# Upstream's own HD-1910 tasks (fork/develop @ a80789f): the velocity recipe with
+# the Feetech actuator and nothing else changed. They are registered first so the
+# generic twin pass below leaves them alone — same task ids, same convention.
+from .microduck_hd1910_env_cfg import (  # noqa: E402
+    MicroduckHD1910RlCfg,
+    make_microduck_hd1910_velocity_env_cfg,
+)
+
+for _terrain, _rough in (("Flat", False), ("Rough", True)):
+    register_mjlab_task(
+        task_id=f"Mjlab-Velocity-{_terrain}-MicroDuck-HD1910",
+        env_cfg=make_microduck_hd1910_velocity_env_cfg(rough=_rough),
+        play_env_cfg=make_microduck_hd1910_velocity_env_cfg(play=True, rough=_rough),
+        rl_cfg=MicroduckHD1910RlCfg,
+        runner_cls=MicroduckOnPolicyRunner,
+    )
+
+# The same swap for EVERY other family: one HD-1910 twin per registered task, so a
+# whole action-family survey can be trained on the new servo (see hd1910_twins.py
+# for the tasks that cannot be mirrored faithfully, and why).
+from .hd1910_twins import register_hd1910_twins  # noqa: E402
+
+register_hd1910_twins(MicroduckOnPolicyRunner)

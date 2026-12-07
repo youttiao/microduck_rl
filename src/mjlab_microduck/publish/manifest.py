@@ -26,7 +26,23 @@ SCHEMA_VERSION = 2
 MODEL_API = 1
 OBS_LEN = 61
 ACTION_LEN = 14
-ROBOT: dict[str, Any] = {"model": "microduck", "hw_rev": 1, "servos": "xl330", "control_hz": 50}
+
+# The robot a policy is for. `servos` is WHICH SERVO the policy was trained
+# against — it is not decoration: the same duck body carries two different
+# servos, and a policy learned on one of them does not transfer to the other
+# (the HD-1910 has 1.4x the closed-loop stiffness, 3.3x the gearbox dead zone
+# and a firmware goal rate limiter the XL330 has not). The daemon does not read
+# this field yet, so a wrong value cannot break a robot — but the site shows
+# it, and a reader has to be able to tell which servo a policy needs.
+SERVOS = ("xl330", "hd1910")
+DEFAULT_SERVOS = "xl330"
+
+ROBOT: dict[str, Any] = {
+    "model": "microduck",
+    "hw_rev": 1,
+    "servos": DEFAULT_SERVOS,
+    "control_hz": 50,
+}
 
 # The one `.onnx` a repo carries. The daemon takes the sole `.onnx` in a repo and refuses several.
 POLICY_FILE = "policy.onnx"
@@ -102,6 +118,25 @@ def normalise_entry_pose(value: str) -> str:
             f"means standing. Use one of {ENTRY_POSES}."
         )
     return pose
+
+
+def normalise_servos(value: str) -> str:
+    """Which servo a policy was trained against.
+
+    The daemon ignores this field, so a wrong value cannot break a robot — but it
+    tells a reader the wrong thing, and the two servos really do need different
+    policies (the HD-1910 has 1.4x the closed-loop stiffness, 3.3x the gearbox
+    dead zone and a firmware goal rate limiter the XL330 has not). An unknown
+    servo is refused here rather than written out: a typo like `hd-1910` would
+    otherwise ship a manifest whose `servos` nobody can act on.
+    """
+    text = (value or "").strip().lower()
+    if text not in SERVOS:
+        raise ManifestError(
+            f"servos {value!r} is not one of {SERVOS}. The duck body is the same, but a "
+            f"policy trained against one servo does not transfer to the other."
+        )
+    return text
 
 
 @dataclass(frozen=True)
@@ -236,6 +271,7 @@ def build_manifest(
     encoding: str = "constant",
     period_s: float | None = None,
     end_phase: float | None = None,
+    servos: str = DEFAULT_SERVOS,
 ) -> dict[str, Any]:
     """A single-policy manifest the daemon loads without surprises.
 
@@ -391,13 +427,14 @@ def build_manifest(
     if len(idle) != 3:
         raise ManifestError("idle is a 3-vector twist")
     entry_pose = normalise_entry_pose(entry_pose)
+    servos = normalise_servos(servos)
 
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "model_api": MODEL_API,
         "obs_len": OBS_LEN,
         "action_len": ACTION_LEN,
-        "robot": dict(ROBOT),
+        "robot": {**ROBOT, "servos": servos},
         "name": name,
         "kind": kind,
         "entry_pose": entry_pose,
@@ -471,6 +508,11 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
     model = (manifest.get("robot") or {}).get("model")
     if model is not None and model.lower() != ROBOT["model"]:
         raise ManifestError(f"robot.model {model!r}: this is a {ROBOT['model']} policy repo")
+    servos = (manifest.get("robot") or {}).get("servos")
+    if servos is not None:
+        # An unknown servo is not a broken robot — the daemon ignores the field —
+        # but it IS a manifest that cannot be acted on, so it is refused here.
+        normalise_servos(str(servos))
     kind = manifest.get("kind")
     if kind is not None and kind not in (*KINDS, "scripted"):
         raise ManifestError(f"kind {kind!r} is not one of episodic, perpetual, scripted")
