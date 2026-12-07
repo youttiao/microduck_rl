@@ -192,7 +192,7 @@ def make_microduck_flamingo_cycle_env_cfg(play: bool = False, hard: bool = False
         func=microduck_mdp.fl_swing_foot_clear, weight=1.5,
         params={"command_name": "twist", "left_cfg": left_site, "right_cfg": right_site,
                 "sensor_name": feet_sensor, "target": SWING_CLEAR_TARGET_Z, "std": SWING_CLEAR_STD,
-                "lo": SWING_CLEAR_LO, "hi": SWING_CLEAR_HI},
+                "lo": SWING_CLEAR_LO, "hi": SWING_CLEAR_HI, "shape": SWING_CLEAR_SHAPE},
     )
     cfg.rewards["pose_track"] = RewardTermCfg(
         func=microduck_mdp.fl_pose_track, weight=1.5,
@@ -219,9 +219,16 @@ def make_microduck_flamingo_cycle_env_cfg(play: bool = False, hard: bool = False
     # only had to clear the ground by a hair, so nothing paid for the posture
     # the policy is named after. Weight 0.5 makes the conjunction pay: the
     # stance foot down AND the swing foot up.
+    #
+    # ``min_clearance`` is what stops "a hair" from counting: the contact
+    # sensor cannot tell a foot that hovers 10 mm above the floor from one held
+    # at 16 cm, and the HD-1910 flamingo used exactly that to collect the
+    # success bonus without ever lifting the foot (measured 2026-12-08).
     cfg.rewards["commanded_support"] = RewardTermCfg(
         func=microduck_mdp.fl_single_support_success, weight=0.5,
-        params={"command_name": "twist", "sensor_name": feet_sensor},
+        params={"command_name": "twist", "sensor_name": feet_sensor,
+                "left_cfg": left_site, "right_cfg": right_site,
+                "min_clearance": SWING_CLEAR_MIN_SUPPORT_Z},
     )
 
     # ── Command: posture flag + side in the twist slots ───────────────────────
