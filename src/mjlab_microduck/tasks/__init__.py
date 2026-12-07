@@ -79,6 +79,22 @@ from .microduck_roulade_env_cfg import (
     MicroduckRouladeRlCfg,
 )
 from .backlash import make_backlash_variant
+from .microduck_hd1910_env_cfg import (
+    MicroduckHD1910RlCfg,
+    make_microduck_hd1910_velocity_env_cfg,
+)
+
+# Feetech HD-1910 baseline. Separate task IDs keep the XL330 tasks untouched:
+# the actuator model differs, so a policy trained for one does not transfer to
+# the other — they are separate training runs, not interchangeable checkpoints.
+for _terrain, _rough in (("Flat", False), ("Rough", True)):
+    register_mjlab_task(
+        task_id=f"Mjlab-Velocity-{_terrain}-MicroDuck-HD1910",
+        env_cfg=make_microduck_hd1910_velocity_env_cfg(rough=_rough),
+        play_env_cfg=make_microduck_hd1910_velocity_env_cfg(play=True, rough=_rough),
+        rl_cfg=MicroduckHD1910RlCfg,
+        runner_cls=MicroduckOnPolicyRunner,
+    )
 
 # Standard velocity task
 register_mjlab_task(
