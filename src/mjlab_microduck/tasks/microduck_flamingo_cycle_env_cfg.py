@@ -94,6 +94,26 @@ ZERO_SIDE_PROB = 0.5     # P(observed side = 0 | stand): trains the runtime's al
 # foot" has to look like.
 SWING_CLEAR_TARGET_Z = 0.17
 SWING_CLEAR_STD = 0.05
+# The SHAPE of the clearance reward.
+#
+# "gaussian" is what the published HD-1910 flamingo was trained with. It peaks
+# at the target, so its gradient collapses near the floor: 0.0025 /m at z = 5 mm
+# against 16.7 /m at z = 140 mm (factor 6700). A foot that hovers a centimetre
+# above the floor therefore feels nothing for climbing — and `commanded_support`
+# paid the full 0.5 for it, because "off the floor" and "10 mm up" are the same
+# thing to a contact sensor. Measured on the HD-1910 run of 2026-12-08: the
+# swing foot sat at 5.5 mm at it 800 and 10.5 mm at it 1300 on one side, while
+# the mirrored side reached 163 mm — a local optimum the Gaussian cannot leave.
+#
+# "ramp" is linear from the floor up to the target (gradient 1/target = 5.9 /m
+# everywhere below it, i.e. 2400x more pull at 5 mm than the Gaussian gives)
+# and flat above it, so the hover-at-1-cm optimum stops being one.
+SWING_CLEAR_SHAPE = "ramp"
+# The success bonus now asks for the swing foot to be CLEARLY up (site height),
+# not merely "not in contact". 0.06 m on the site is ~3.6 cm of sole clearance
+# — well below the 0.163 m the good side reaches and well above the 0.0105 m
+# the stuck one reaches.
+SWING_CLEAR_MIN_SUPPORT_Z = 0.06
 # The contact tax and the clearance reward both engage earlier in the ramp,
 # so the lift starts with the weight shift instead of after it.
 SWING_CONTACT_LO = 0.0

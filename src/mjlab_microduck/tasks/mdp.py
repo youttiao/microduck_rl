@@ -9027,14 +9027,36 @@ def fl_swing_foot_clear(
     std: float = 0.03,
     lo: float = 0.6,
     hi: float = 1.0,
+    shape: str = "gaussian",
 ) -> torch.Tensor:
-    """Gaussian on the swing-foot height around ``target``, gated on stance
-    contact (no hopping) and on the lift being due (smoothstep of α)."""
+    """Swing-foot height around ``target``, gated on stance contact (no hopping)
+    and on the lift being due (smoothstep of α).
+
+    ``shape="gaussian"`` is the original: exp(−((z−target)/std)²). It is a PEAK
+    at the target, so its gradient collapses near the floor — at z = 5 mm it is
+    0.0025 /m against 16.7 /m at z = 140 mm, a factor of 6700. A foot that ends
+    up hovering a centimetre above the ground therefore feels almost nothing
+    for climbing, while ``commanded_support`` (which only asks "is the other
+    foot off the floor at all") pays in full. That is a local optimum with no
+    way out, and it is what the HD-1910 flamingo fell into on one side
+    (measured 2026-12-08: the swing foot sat at 5.5 mm at it 800 and 10.5 mm at
+    it 1300, while the mirrored side reached 163 mm).
+
+    ``shape="ramp"`` is linear from the floor up to the target and flat above
+    it: the gradient is 1/target = 5.9 /m everywhere below the target, so a
+    foot at 5 mm feels 2400× more pull than the Gaussian gives it, and the
+    hover-at-1-cm optimum stops being one.
+    """
     _, side, alpha = _fl_ctx(env, command_name)
     _, left, right = _fl_site_xyz(env, left_cfg, right_cfg)
     swing = torch.where((side > 0).unsqueeze(1), left, right)
     z = swing[:, 2] - env.scene.terrain.env_origins[:, 2]
-    reward = torch.exp(-((z - target) / std) ** 2)
+    if shape == "gaussian":
+        reward = torch.exp(-((z - target) / std) ** 2)
+    elif shape == "ramp":
+        reward = torch.clamp(z / max(target, 1e-6), 0.0, 1.0)
+    else:
+        raise ValueError(f"fl_swing_foot_clear: unknown shape {shape!r}")
     stance_found, _ = _fl_feet_found(env, sensor_name, side)
     return reward * stance_found * _smoothstep(alpha, lo, hi)
 
@@ -9127,13 +9149,29 @@ def fl_stance_side_tilt(
 
 def fl_single_support_success(
     env: ManagerBasedRlEnv, command_name: str, sensor_name: str,
+    left_cfg: SceneEntityCfg | None = None,
+    right_cfg: SceneEntityCfg | None = None,
+    min_clearance: float = 0.0,
 ) -> torch.Tensor:
     """Diagnostic (log-only, weight 0 is fine): 1 when the commanded state is
-    realised — one foot down and the other up in flamingo, both down in stand."""
+    realised — one foot down and the other up in flamingo, both down in stand.
+
+    ``min_clearance`` (metres, on the swing-foot SITE) turns the "the other
+    foot is off the ground" half into "the other foot is CLEARLY off the
+    ground". Without it a foot that hovers a centimetre above the floor is
+    worth the same as one held at the target height, which is why the
+    HD-1910 flamingo could settle for 10 mm (measured 2026-12-08) and still
+    collect the success bonus. 0 keeps the old, contact-only meaning.
+    """
     flag, side, _ = _fl_ctx(env, command_name)
     stance, swing = _fl_feet_found(env, sensor_name, side)
     one_foot = stance * (1.0 - swing)
     two_feet = stance * swing
+    if min_clearance > 0.0 and left_cfg is not None and right_cfg is not None:
+        _, left, right = _fl_site_xyz(env, left_cfg, right_cfg)
+        swing_pos = torch.where((side > 0).unsqueeze(1), left, right)
+        z = swing_pos[:, 2] - env.scene.terrain.env_origins[:, 2]
+        one_foot = one_foot * (z >= min_clearance).to(one_foot.dtype)
     return torch.where(flag > 0.5, one_foot, two_feet)
 
 
