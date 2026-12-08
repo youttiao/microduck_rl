@@ -69,7 +69,7 @@ POSTURE_DWELL_S = (2.5, 5.0)
 # the reward gates below (lo/hi) were moved with it.
 RAMP_S = 1.0
 FLAMINGO_PROB = 0.6      # probability a resample commands ONE foot
-IN_POSE_PROB = 0.6       # spawn bucket: in the one-foot pose (ramped down by curriculum)
+IN_POSE_PROB = 0.5       # spawn bucket: in the one-foot pose (the curriculum sets the variant's value)
 ZERO_SIDE_PROB = 0.5     # P(observed side = 0 | stand): trains the runtime's all-zero idle command
 
 # Swing-foot clearance target — measured, not guessed (2026-12-08).
@@ -120,10 +120,32 @@ SWING_CONTACT_LO = 0.0
 SWING_CONTACT_HI = 0.45
 SWING_CLEAR_LO = 0.25
 SWING_CLEAR_HI = 0.7
-MAX_PUSH = 0.15          # m/s, final push stage (0.25 broke stage 1, see curricula)
 MAX_ACTION_RATE_W = -0.5
-HARD_PUSH = 0.25         # hard variant: extra push stage
-HARD_PUSH_IT = 1400
+
+# ── The spawn mix: how often a reset starts the duck IN the one-foot pose ──
+#
+# The rest of the resets start it standing at HOME, which is the state the
+# runtime is actually in when it writes the flag — so the "get up" transition
+# has to be trained as much as the "hold".
+#
+# The value comes from the HD-1910 run of 2026-12-08 (4500 it), averaged over
+# the windows between the schedule's steps:
+#
+#   window                         reward  falls  swing_foot_clear
+#   in_pose 0.6, no push              50.4    8.5         0.111
+#   in_pose 0.4, push 0.08            56.4    0.8         0.360   <- best
+#   in_pose 0.4, push 0.15            45.3    1.8         0.252
+#   in_pose 0.3, push 0.15            44.3    1.9         0.223
+#   in_pose 0.3, push 0.25            44.7    1.2         0.239
+#
+# The push step (it 1500) cost 11 reward points and 30% of the clearance
+# term; the spawn step (it 1800) cost 1. So the push schedule is what broke
+# the run, and 0.4 is the mix the best window ran with.
+#
+# hard = 0.4 — the published variant. plain = 0.5, gentle = 0.6.
+IN_POSE_PROB_HARD = 0.4
+IN_POSE_PROB_PLAIN = 0.5
+IN_POSE_PROB_GENTLE = 0.6
 
 # The length of the run this env's curricula are written for. The difficulty
 # curve is the same one the 3000-iter run used, stretched over a longer run:
@@ -152,13 +174,18 @@ FLAMINGO_GRAVITY_LEFT = (FLAMINGO_GRAVITY_B[0], -FLAMINGO_GRAVITY_B[1], FLAMINGO
 
 
 def make_microduck_flamingo_cycle_env_cfg(play: bool = False, hard: bool = False, gentle: bool = False) -> ManagerBasedRlEnvCfg:
-    """``hard``: run-2 variant — pushes ramp on to HARD_PUSH m/s at HARD_PUSH_IT
-    (run 1 topped out at 0.15 and fell, rather than stepping down, for pushes
-    ≥ 0.18 m/s backward / toward the stance side in the CPU stress test).
-    ``gentle``: run-3 pacing for a 3000-it run — both cycle runs stepped DOWN in
-    reward / episode length at the in-pose 0.4 → 0.3 spawn step (it 1200) and
-    at the 0.25 m/s stage (it 1400); spread the spawn ramp over 2100 it, pushes
-    0.08 / 0.15 at it 600 / 1200 and (with ``hard``) 0.25 at it 2400."""
+    """Three variants, one difference: how often a reset starts the duck IN the
+    one-foot pose (see IN_POSE_PROB_* above).
+
+    ``hard`` (0.35): the published variant — the pose is mostly reached from
+    standing, which is what the runtime does when it writes the flag.
+    ``plain`` (0.5): half and half. ``gentle`` (0.6): more in-pose starts, an
+    easier hold.
+
+    **No pushes, in any variant.** Every run of this task that had pushes lost
+    the pose skill (see the curricula below), and the reward has no term for
+    push recovery.
+    """
     cfg = make_microduck_flamingo_env_cfg(play=play)
     cfg.episode_length_s = EPISODE_LENGTH_S
 
@@ -268,26 +295,36 @@ def make_microduck_flamingo_cycle_env_cfg(play: bool = False, hard: bool = False
         },
     )
 
-    # ── Curricula: transitions are harder than the hold → later ramps ─────────
-    # Lesson from stage-1 run flamingo-s1-long (2026-08-29): the 0.25 m/s push
-    # stage (it 1000) on top of the −1.0 action-rate tax halved the reward and
-    # the policy never recovered (jittery, saturated actions). Pushes stop at
-    # MAX_PUSH and the smoothness tax at MAX_ACTION_RATE_W here.
+    # ── Curricula ──────────────────────────────────────────────────────────
     #
-    # The stage boundaries below are the 3000-iter schedule scaled to
-    # TOTAL_ITERS: a longer run spends proportionally longer at each
-    # difficulty instead of sitting at the last stage from it 1400 on. The
-    # scaling keeps the SHAPE of the curve, which is what the earlier runs
-    # were tuned against.
+    # The stage boundaries are the 3000-iter reference schedule stretched to
+    # TOTAL_ITERS: a longer run spends proportionally longer at each stage
+    # instead of sitting at the last one from it 1400 on. The scaling keeps
+    # the SHAPE of the curve, which is what the earlier runs were tuned
+    # against.
     def _stage(iters: int) -> int:
         """A stage boundary, stretched from the 3000-iter reference run."""
         return int(round(iters * TOTAL_ITERS / REFERENCE_ITERS)) * NUM_STEPS_PER_ENV
 
+    #
+    # **No pushes.** Every run of this task that had pushes lost the pose:
+    #   * stage 1 (2026-08-29, run flamingo-s1-long): the 0.25 m/s stage on
+    #     top of the −1.0 action-rate tax halved the reward and the policy
+    #     never recovered ("jittery, saturated actions");
+    #   * the HD-1910 run of 2026-12-08 (4500 it, the published one): the
+    #     reward peaked at 65.3 at it 1000 (no pushes) and fell to 36.9 at
+    #     it 2500 (0.25 m/s), the falls went 0.4 → 2.5 per episode and the
+    #     episode length 496 → 412 steps — and swing_foot_clear fell from
+    #     0.464 to 0.180. **The pose got worse while the schedule said the
+    #     task was "harder".**
+    # A duck that is pushed while it stands on one foot is a different task:
+    # this reward has no term for push recovery, and the release gate (fall
+    # rate, per-side clearance, single support) measures the un-pushed pose.
+    # So the flamingo trains without pushes, and the only thing that gets
+    # harder later is how SMOOTH the motion is.
     cfg.curriculum["push_magnitude"].params["push_stages"] = [
-        {"step": 0,                         "velocity_range": {"x": (0.0, 0.0),    "y": (0.0, 0.0)}},
-        {"step": _stage(500),               "velocity_range": {"x": (-0.08, 0.08), "y": (-0.08, 0.08)}},
-        {"step": _stage(1000),              "velocity_range": {"x": (-MAX_PUSH, MAX_PUSH), "y": (-MAX_PUSH, MAX_PUSH)}},
-    ] + ([{"step": _stage(HARD_PUSH_IT), "velocity_range": {"x": (-HARD_PUSH, HARD_PUSH), "y": (-HARD_PUSH, HARD_PUSH)}}] if hard else [])
+        {"step": 0, "velocity_range": {"x": (0.0, 0.0), "y": (0.0, 0.0)}},
+    ]
     cfg.curriculum["action_rate_weight"].params["weight_stages"] = [
         {"step": 0,                         "weight": -0.1},
         {"step": _stage(600),               "weight": MAX_ACTION_RATE_W},
@@ -301,29 +338,20 @@ def make_microduck_flamingo_cycle_env_cfg(play: bool = False, hard: bool = False
         {"step": 0,                         "params": {"std": 0.03}},
         {"step": _stage(700),               "params": {"std": 0.02}},
     ]
+    # The spawn mix is CONSTANT (see IN_POSE_PROB_* above): the pose is
+    # reached from standing as often as it is held.
+    in_pose_prob = (IN_POSE_PROB_GENTLE if gentle
+                    else IN_POSE_PROB_HARD if hard
+                    else IN_POSE_PROB_PLAIN)
     cfg.curriculum["in_pose_prob"] = CurriculumTermCfg(
         func=microduck_mdp.event_param_curriculum,
         params={
             "event_name": "set_flamingo_cycle_state",
             "param_stages": [
-                {"step": 0,                        "params": {"in_pose_prob": 0.6}},
-                {"step": _stage(600),               "params": {"in_pose_prob": 0.4}},
-                {"step": _stage(1200),              "params": {"in_pose_prob": 0.3}},
+                {"step": 0, "params": {"in_pose_prob": in_pose_prob}},
             ],
         },
     )
-    if gentle:
-        cfg.curriculum["in_pose_prob"].params["param_stages"] = [
-            {"step": 0,                        "params": {"in_pose_prob": 0.6}},
-            {"step": _stage(700),              "params": {"in_pose_prob": 0.5}},
-            {"step": _stage(1400),             "params": {"in_pose_prob": 0.4}},
-            {"step": _stage(2100),             "params": {"in_pose_prob": 0.3}},
-        ]
-        cfg.curriculum["push_magnitude"].params["push_stages"] = [
-            {"step": 0,                        "velocity_range": {"x": (0.0, 0.0),    "y": (0.0, 0.0)}},
-            {"step": _stage(600),              "velocity_range": {"x": (-0.08, 0.08), "y": (-0.08, 0.08)}},
-            {"step": _stage(1200),             "velocity_range": {"x": (-MAX_PUSH, MAX_PUSH), "y": (-MAX_PUSH, MAX_PUSH)}},
-        ] + ([{"step": _stage(2400), "velocity_range": {"x": (-HARD_PUSH, HARD_PUSH), "y": (-HARD_PUSH, HARD_PUSH)}}] if hard else [])
     return cfg
 
 
