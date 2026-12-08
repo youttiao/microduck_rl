@@ -177,7 +177,7 @@ def make_microduck_flamingo_cycle_env_cfg(play: bool = False, hard: bool = False
     """Three variants, one difference: how often a reset starts the duck IN the
     one-foot pose (see IN_POSE_PROB_* above).
 
-    ``hard`` (0.35): the published variant — the pose is mostly reached from
+    ``hard`` (0.4): the published variant — the pose is mostly reached from
     standing, which is what the runtime does when it writes the flag.
     ``plain`` (0.5): half and half. ``gentle`` (0.6): more in-pose starts, an
     easier hold.
