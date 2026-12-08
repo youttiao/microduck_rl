@@ -535,26 +535,12 @@ for _name in _EXPRESSIVE_STEP_MOTIONS:
 
 
 # ── HD-1910 (Feetech) servo: the same robot, a different actuator ─────────────
-# Upstream's own HD-1910 tasks (fork/develop @ a80789f): the velocity recipe with
-# the Feetech actuator and nothing else changed. They are registered first so the
-# generic twin pass below leaves them alone — same task ids, same convention.
-from .microduck_hd1910_env_cfg import (  # noqa: E402
-    MicroduckHD1910RlCfg,
-    make_microduck_hd1910_velocity_env_cfg,
-)
-
-for _terrain, _rough in (("Flat", False), ("Rough", True)):
-    register_mjlab_task(
-        task_id=f"Mjlab-Velocity-{_terrain}-MicroDuck-HD1910",
-        env_cfg=make_microduck_hd1910_velocity_env_cfg(rough=_rough),
-        play_env_cfg=make_microduck_hd1910_velocity_env_cfg(play=True, rough=_rough),
-        rl_cfg=MicroduckHD1910RlCfg,
-        runner_cls=MicroduckOnPolicyRunner,
-    )
-
-# The same swap for EVERY other family: one HD-1910 twin per registered task, so a
-# whole action-family survey can be trained on the new servo (see hd1910_twins.py
-# for the tasks that cannot be mirrored faithfully, and why).
+# The velocity HD-1910 tasks are registered near the top of this file (the
+# "Feetech HD-1910 baseline" block). They must NOT be registered a second time:
+# the registry raises on a duplicate, and that error aborts this import before
+# the twin pass below runs -- which is exactly what happened once: every twin
+# (including the three flamingo ones) silently vanished from the registry, and
+# the export and measurement scripts stopped recognising the task id.
 from .hd1910_twins import register_hd1910_twins  # noqa: E402
 
 register_hd1910_twins(MicroduckOnPolicyRunner)
