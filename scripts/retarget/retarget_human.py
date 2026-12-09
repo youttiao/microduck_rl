@@ -760,21 +760,49 @@ def retarget(joints: np.ndarray, names: list[str] | None, fps: float,
     return t, vals, info, q_head, steps
 
 
+def _moving_median(x: np.ndarray, window: int) -> np.ndarray:
+    """The local level of a path, as a moving median.
+
+    A moving average lags behind a corner; a moving median sits on it. The
+    subject's root path turns and stops -- a person who stops walking and
+    starts again -- and what the reference wants is the path's local LEVEL,
+    not a smoothed version that trails behind the turn.
+    """
+    window = max(1, int(window))
+    if window <= 1:
+        return x.copy()
+    pad = window // 2
+    xp = np.pad(x, ((pad, pad), (0, 0)), mode="edge")
+    out = np.empty_like(x)
+    for i in range(len(x)):
+        out[i] = np.median(xp[i:i + window], axis=0)
+    return out
+
+
 def retarget_full_body(joints: np.ndarray, names: list[str] | None, fps: float,
                        yaw0: float,
                        length_scale: float | None = None,
                        time_scale: float | None = None,
                        contact_height: float = DEFAULT_CONTACT_HEIGHT,
-                       max_clearance: float = DEFAULT_MAX_CLEARANCE):
+                       max_clearance: float = DEFAULT_MAX_CLEARANCE,
+                       drift_seconds: float = 1.0):
     """Human motion -> the 12 step channels (STEP_COLS order).
 
     `joints` must already be in the gravity-aligned reference frame (see
     `to_reference_frame`), so z is vertical and x, y horizontal.
 
-    The channels are, per foot: the horizontal DISPLACEMENT from that foot's
-    own start position, in the start heading frame; the swing clearance above
-    the start height; and the contact schedule (1 = loaded/planted). Plus the
+    The channels are, per foot: the horizontal DISPLACEMENT of the foot from
+    where it began, in the start heading frame; the swing clearance above the
+    start height; and the contact schedule (1 = loaded/planted). Plus the
     root's horizontal displacement.
+
+    The displacements are measured IN PLACE -- relative to the body's own
+    frame, not to the lab's. A mocap clip travels: the subject walks metres
+    away from where they started, and a raw displacement from that start
+    would ask the duck to cross the room once scaled down. The duck's
+    stepping task is in place (its foot targets live in a ~45 mm window
+    around where its feet began), so the reference has to be too: the feet
+    step around the body, and the body stays put, keeping its sway.
 
     Length and time scaling
     -----------------------
@@ -858,9 +886,29 @@ def retarget_full_body(joints: np.ndarray, names: list[str] | None, fps: float,
         return np.stack((c * xy[:, 0] + s * xy[:, 1],
                          -s * xy[:, 0] + c * xy[:, 1]), axis=1)
 
-    lf_disp = to_start(lf[:, :2] - lf[0, :2])
-    rf_disp = to_start(rf[:, :2] - rf[0, :2])
-    root_disp = to_start(pelvis[:, :2] - pelvis[0, :2])
+    # The reference is measured IN PLACE -- in the body's own frame, not in
+    # the lab's. A mocap clip travels: the subject walks metres away from
+    # where they started, so the raw displacement from that start grows to
+    # metres (half a metre once scaled to the duck). The duck's stepping task
+    # is in place -- its foot targets live in a ~45 mm window around where its
+    # feet began -- so a reference carrying the lab's travel asks the duck to
+    # cross the room. That target is unreachable, and it is past the step
+    # reward's error clamp, so the stepping term hands back no gradient at
+    # all: the policy learns to stand still instead.
+    #
+    # So the feet are measured RELATIVE TO THE BODY (they step around it) and
+    # the body is measured RELATIVE TO ITS OWN SMOOTH PATH (it stays where it
+    # is, with the sway and the pace bob left in).
+    lf_rel = lf[:, :2] - pelvis[:, :2]
+    rf_rel = rf[:, :2] - pelvis[:, :2]
+    drift = _moving_median(pelvis[:, :2], max(1, int(round(drift_seconds * fps))))
+    root_rel = pelvis[:, :2] - drift
+    root_disp = to_start(root_rel - root_rel[0])
+    # The foot's absolute displacement is the body's plus the foot's own
+    # motion relative to the body -- the same identity the duck lives by, so
+    # the two channels stay mutually reachable.
+    lf_disp = root_disp + to_start(lf_rel - lf_rel[0])
+    rf_disp = root_disp + to_start(rf_rel - rf_rel[0])
     max_travel = max(float(np.abs(lf_disp).max()), float(np.abs(rf_disp).max()), 1e-6)
 
     # --- length scale -------------------------------------------------------
@@ -900,9 +948,11 @@ def retarget_full_body(joints: np.ndarray, names: list[str] | None, fps: float,
         stance = max_travel
 
     if length_scale is None:
-        # Cap so the per-stance travel lands inside the workspace the stepping
-        # env's rewards were tuned against.
-        length_scale = min(leg_k, REFERENCE_FOOT_TRAVEL / max(stance, 1e-6))
+        # Cap so the reference's travel lands inside the workspace the stepping
+        # env's rewards were tuned against. The cap has to cover the travel
+        # the reference actually carries -- the foot's motion in place -- not
+        # just one stance of it, or the cap binds on the wrong quantity.
+        length_scale = min(leg_k, REFERENCE_FOOT_TRAVEL / max(stance, max_travel, 1e-6))
     if time_scale is None:
         time_scale = 1.0 / math.sqrt(length_scale)
 
@@ -960,18 +1010,20 @@ def retarget_full_body(joints: np.ndarray, names: list[str] | None, fps: float,
         "duck_total_foot_travel_m": round(max_travel * length_scale, 4),
         "duck_max_clearance_mm": round(float(max(lf_clear.max(), rf_clear.max()) * 1000), 2),
         "duck_root_travel_mm": round(float(np.abs(root_disp * length_scale).max() * 1000), 1),
+        # How far the subject travelled through the lab -- the travel the
+        # reference deliberately does NOT carry. Kept for the record: it is
+        # what used to make these references unreachable.
+        "human_lab_travel_m": round(float(
+            np.linalg.norm(pelvis[:, :2] - pelvis[0, :2], axis=1).max()), 3),
         "left_planted_frac": round(float(l_contact.mean()), 3),
         "right_planted_frac": round(float(r_contact.mean()), 3),
         "left_contact_switches": int(np.sum(np.abs(np.diff(l_contact)) > 0.5)),
         "right_contact_switches": int(np.sum(np.abs(np.diff(r_contact)) > 0.5)),
     }
-    if info["duck_root_travel_mm"] > REFERENCE_FOOT_TRAVEL * 1000:
+    if info["duck_total_foot_travel_m"] > REFERENCE_FOOT_TRAVEL:
         info["warning"] = (
-            "the motion translates: the root travels more than the duck's step "
-            "reach. The stepping env measures the foot's ABSOLUTE displacement "
-            "from its start, so the reference can still be matched, but the "
-            "episode gets long and the duck is really walking -- use the "
-            "velocity task for locomotion and this one for in-place motion."
+            "even measured in place, the foot travels more than the duck's "
+            "step reach -- the stepping reward cannot be earned on this clip."
         )
     return t_in * time_scale, steps, info
 

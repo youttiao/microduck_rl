@@ -9,10 +9,27 @@ this reads them directly and writes the same `.npz` the retargeter takes.
 
 The ASF format
 --------------
-`:bonedata` gives every bone a `direction` (a unit vector in the parent's
-frame), a `length`, an `axis` (the bone's own local frame, as three Euler
-angles) and its `dof` (which rotations it has). `:hierarchy` gives the
-tree. `:units length 0.45` says one ASF unit is 0.45 m.
+`:bonedata` gives every bone a `direction` (a unit vector), a `length`, an
+`axis` (the bone's own local frame, as three Euler angles) and its `dof`
+(which rotations it has). `:hierarchy` gives the tree. `:units length 0.45`
+says one ASF unit is 0.45 m.
+
+The forward kinematics is the one every reference implementation uses (CMU's
+own asfamc, cgkit's reader, polymelt, the HumanML3D CMU converter):
+
+    M[bone] = M[parent] @ C @ L @ C^T        # the bone's world orientation
+    E[bone] = E[parent] + length * (M[bone] @ direction)
+
+where `C` is the bone's `axis` frame and `L` the product of its DOF
+rotations. Two details are easy to get wrong and both wreck the motion:
+
+  * the link is carried by the BONE, not by its parent -- a bone's DOFs
+    swing the bone, and the bone's own direction and length say how far
+    along that bone its child sits;
+  * the ASF spells its DOF axes "rx", "ry", "rz", and a rotation helper
+    that only knows "x", "y", "z" silently turns every one of them into a
+    rotation about Z -- which turns every leg's flexion into a sideways
+    swing.
 
 The AMC file is one frame per block: a line per bone with DOFs, in the
 hierarchy's order, with the values in that bone's `dof` order, in degrees.
@@ -279,6 +296,10 @@ def forward_kinematics(skel: Skeleton, frames: list[dict[str, list[float]]],
     Each bone is solved for ALL the frames at once (the bones' local frames
     do not change from frame to frame), which keeps a five-megabyte AMC
     file to a few seconds.
+
+    The bone's origin is its parent's origin plus the bone's own direction
+    and length, carried by the BONE's world rotation -- so the bone's DOFs
+    swing the bone and everything below it. See the module docstring.
     """
     names = [b.name for b in skel.bones]
     n_bones = len(skel.bones)
@@ -332,13 +353,28 @@ def forward_kinematics(skel: Skeleton, frames: list[dict[str, list[float]]],
         else:
             p_pos, p_R = pos[:, pid], rot[:, pid]
         rot[:, i] = p_R @ local
-        pos[:, i] = p_pos + np.einsum("nij,j->ni", p_R, bone.direction * bone.length)
+        # The bone's link is carried by the BONE, not by its parent: a bone's
+        # dofs swing the bone, and the bone's own direction and length say how
+        # far along that bone its child sits. This is the convention every
+        # reference implementation uses (CMU's own asfamc, cgkit's reader,
+        # polymelt, the HumanML3D CMU converter):
+        #
+        #     M[bone] = M[parent] @ C @ L @ C^T
+        #     E[bone] = E[parent] + length * (M[bone] @ direction)
+        #
+        # Placing the link with the PARENT's rotation instead loses every
+        # bone's swing: the femur's rx (the thigh's flexion) then moves the
+        # shin about the knee and leaves the knee itself where it was, so the
+        # leg never swings fore-aft and the retargeted gait is a shuffle.
+        pos[:, i] = p_pos + np.einsum("nij,j->ni", rot[:, i],
+                                      bone.direction * bone.length)
 
     return pos, rot, names
 
 
 def _axis_rotation(axis: str, degrees: float) -> np.ndarray:
     c, s = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+    axis = axis[-1].lower()          # the ASF spells its dofs "rx", "ry", "rz"
     if axis == "x":
         return np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
     if axis == "y":
@@ -347,10 +383,14 @@ def _axis_rotation(axis: str, degrees: float) -> np.ndarray:
 
 
 def _axis_rotation_batch(axis: str, degrees: np.ndarray) -> np.ndarray:
-    """(N,) angles -> (N, 3, 3) rotation matrices."""
+    """(N,) angles -> (N, 3, 3) rotation matrices.
+
+    `axis` may be spelled "x" or the ASF's "rx"; both mean the same axis.
+    """
     c, s = np.cos(np.radians(degrees)), np.sin(np.radians(degrees))
     n = len(degrees)
     M = np.zeros((n, 3, 3))
+    axis = axis[-1].lower()
     if axis == "x":
         M[:, 0, 0] = 1.0
         M[:, 1, 1] = c

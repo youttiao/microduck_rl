@@ -527,7 +527,7 @@ _PARAMS = __import__("re").compile(r"(\w+)=([-\d.]+)")
 
 
 def _human_motion(pos, names, i0, i1, src_t, times, time_scale, length_scale,
-                  home_left_foot):
+                  home_left_foot, fps=120.0):
     """The human's bone poses on the duck's time base.
 
     The source clip is cut to the SAME window the reference was cut to, and
@@ -548,7 +548,8 @@ def _human_motion(pos, names, i0, i1, src_t, times, time_scale, length_scale,
     where the duck's feet land, and the human's pelvis follows the duck's
     root.
     """
-    from retarget_human import _frames, gravity_frame, resolve_joints, zyx_euler
+    from retarget_human import (_frames, _moving_median, gravity_frame,
+                                resolve_joints, zyx_euler)
 
     idx = resolve_joints(names)
     posw = pos[i0:i1]
@@ -558,12 +559,19 @@ def _human_motion(pos, names, i0, i1, src_t, times, time_scale, length_scale,
     yaw0 = float(yaw[0])
 
     # The body's own shape, in the reference frame: the pelvis's start at the
-    # origin, so the travel is still in there and the pose is not flattened.
+    # origin, so the pose is not flattened.
     pelvis_i = names.index("pelvis")
     P = (posw - posw[0:1, pelvis_i, :]) @ r_ref
     # The lowest the feet ever get is the ground.
     feet = [names.index(n) for n in ("lfoot", "rfoot", "ltoes", "rtoes") if n in names]
     P[:, :, 2] -= float(P[:, feet, 2].min())
+
+    # The clip's own travel through the lab is removed, exactly as the
+    # reference removes it: the reference is in place (the duck steps where it
+    # stands), so the human beside it has to be in place too -- otherwise the
+    # two walk apart and the page stops showing one motion twice.
+    drift = _moving_median(P[:, pelvis_i, :2], max(1, int(round(1.0 * fps))))
+    P[:, :, :2] -= (drift - drift[0])[:, None, :]
 
     # The reference's own start heading, and its own length scale.
     c, s = math.cos(yaw0), math.sin(yaw0)
@@ -754,7 +762,8 @@ def main(argv=None) -> int:
             i0, i1 = pick_active_window(pos, hnames, args.fps, 10.0)
             src_t = np.arange(len(pos)) / args.fps
             human, joints = _human_motion(pos, hnames, i0, i1, src_t, t,
-                                          time_scale, length_scale, duck.home_foot["left_foot"])
+                                          time_scale, length_scale,
+                                          duck.home_foot["left_foot"], args.fps)
 
         duck_poses = duck.poses(ref, steps, duck.home_foot)
         frames = duck_poses.shape[0]
