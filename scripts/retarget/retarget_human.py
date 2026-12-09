@@ -120,6 +120,37 @@ TARGET_STAND_HEIGHT = 0.1152
 # 0.035 puts a full human squat just inside the duck's range.
 DEFAULT_HEIGHT_SCALE = 0.035
 
+# ── The duck's expressive envelope ────────────────────────────────────────────
+# The trunk's attitude on PLANTED feet is not free. The feet are on the
+# ground, so the trunk's YAW comes out of the two hip yaw joints and
+# nothing else: left_hip_yaw is [-0.436, 0.524] and right_hip_yaw
+# [-0.524, 0.436], so the expressive env's own reference test bounds the
+# trunk yaw by min(-left.lo, right.hi) - 0.05 = 0.386 rad.
+#
+# A human pirouette is 344 degrees. The duck's hips give 22. A reference
+# past that is not a hard target, it is a target the policy can never earn
+# -- the same reason the swing clearance is capped at 25 mm and the foot
+# travel at 45 mm. So the trunk is clamped to the envelope, and the
+# clipping is REPORTED: a clip that loses its spin should be seen, not
+# silently shipped as "a dance".
+#
+# Roll and pitch are looser: the ankle can absorb them (the hip roll is
+# only +-0.384, but v3 shipped a 0.55 roll reference on a wider-hip-roll
+# model), so the bounds are the widest the project has ever validated.
+MAX_TRUNK_YAW = 0.386
+MAX_TRUNK_ROLL = 0.55
+MAX_TRUNK_PITCH = 0.75
+
+# The env's own overspeed threshold (expressive_motions.DataMotion.overspeed,
+# 5 rad/s by default). The expressive reference's rates must stay under it --
+# tests/test_expressive_dance.py asserts |rate| <= overspeed * 1.1 -- and a
+# 25 cm robot tumbles at 3.5-5.5 rad/s naturally, so a mocap clip that asks
+# for a 75 rad/s trunk spin is asking for something no policy can track.
+# The rate limiter is the safety net: it turns a spike in the source into a
+# ramp the duck can actually follow.
+DEFAULT_MAX_RATE = 5.0       # rad/s, the angular channels
+DEFAULT_MAX_RATE_DZ = 0.30   # m/s, the height channel
+
 DEFAULT_XML = "src/mjlab_microduck/robot/microduck/robot_groundcontact.xml"
 
 
@@ -411,6 +442,30 @@ def smooth(x: np.ndarray, fps: float, window_s: float = 0.08) -> np.ndarray:
     return out
 
 
+def rate_limit(x: np.ndarray, fps: float, max_rate: np.ndarray) -> np.ndarray:
+    """Clamp each channel's rate to `max_rate` (one limit per column).
+
+    A causal limiter: the output follows the input but never moves faster
+    than the limit, so a spike in the source becomes a ramp. That is what
+    makes the reference trackable -- the duck physically cannot spin its
+    trunk at 75 rad/s, and a reference that asks for it is worth exactly
+    zero tracking reward, every frame.
+
+    The lag it adds is the point: where the source is within the limit the
+    limiter is transparent, and where it is not, the reference becomes the
+    fastest turn the duck could actually hold.
+    """
+    lim = np.asarray(max_rate, dtype=float)
+    if np.any(lim <= 0):
+        raise ValueError("every channel needs a positive rate limit")
+    step = lim / float(fps)
+    y = np.empty_like(x)
+    y[0] = x[0]
+    for i in range(1, len(x)):
+        y[i] = y[i - 1] + np.clip(x[i] - y[i - 1], -step, step)
+    return y
+
+
 def enforce_single_support(contacts, foot_z):
     """A duck with both feet in the air falls over.
 
@@ -472,6 +527,32 @@ def blend_to_zero(x: np.ndarray, tail_frac: float = 0.12,
 
 # ---------------------------------------------------------------- main
 
+def pick_active_window(joints: np.ndarray, names: list[str] | None, fps: float,
+                window_s: float = 10.0) -> tuple[int, int]:
+    """The stretch of a mocap clip with the most foot travel.
+
+    Mocap libraries are minutes long and most of it is standing around; a
+    fixed offset lands on dead air half the time. This picks the window
+    where the feet travel the most -- the most "active" stretch.
+
+    It is a separate function because the showcase has to find the SAME
+    window: it plays the human's source clip next to the duck's reference,
+    and the reference is that window and not the whole clip.
+    """
+    idx = resolve_joints(names)
+    feet_idx = [idx[k] for k in ("l_foot", "r_foot") if k in idx]
+    if not feet_idx:
+        return 0, len(joints)
+    step = np.linalg.norm(np.diff(joints[:, feet_idx, :2], axis=0), axis=2).sum(axis=1)
+    cum = np.concatenate([[0.0], np.cumsum(step)])
+    w = int(window_s * fps)
+    if not (0 < w < len(cum)):
+        return 0, len(joints)
+    travel = cum[w:] - cum[:-w]
+    i0 = int(np.argmax(travel))
+    return i0, i0 + w
+
+
 def retarget(joints: np.ndarray, names: list[str] | None, fps: float,
              ik: DuckHeadIK,
              height_scale: float = DEFAULT_HEIGHT_SCALE,
@@ -486,7 +567,9 @@ def retarget(joints: np.ndarray, names: list[str] | None, fps: float,
              max_seconds: float = 0.0,
              auto_window: float = 0.0,
              rotations: np.ndarray | None = None,
-             rot_names: list[str] | None = None):
+             rot_names: list[str] | None = None,
+             max_rate: float = DEFAULT_MAX_RATE,
+             max_rate_dz: float = DEFAULT_MAX_RATE_DZ):
     """Human joints -> (t, values(8), info, head_joints, steps).
 
     `head_joints` is the solved (neck_pitch, head_pitch, head_yaw, head_roll)
@@ -503,16 +586,7 @@ def retarget(joints: np.ndarray, names: list[str] | None, fps: float,
         # Pick the window with the most foot travel -- the most "active" stretch
         # of the clip. Mocap libraries are minutes long and most of it is
         # standing around; a fixed offset lands on dead air half the time.
-        feet_idx = [idx[k] for k in ("l_foot", "r_foot") if k in idx]
-        if feet_idx:
-            step = np.linalg.norm(
-                np.diff(joints[:, feet_idx, :2], axis=0), axis=2).sum(axis=1)
-            cum = np.concatenate([[0.0], np.cumsum(step)])
-            w = int(auto_window * fps)
-            if 0 < w < len(cum):
-                travel = cum[w:] - cum[:-w]
-                i0 = int(np.argmax(travel))
-                i1 = i0 + w
+        i0, i1 = pick_active_window(joints, names, fps, auto_window)
     if start_seconds or max_seconds:
         i0 = max(0, int(start_seconds * fps))
         i1 = len(joints) if not max_seconds else min(len(joints), i0 + int(max_seconds * fps))
@@ -536,10 +610,29 @@ def retarget(joints: np.ndarray, names: list[str] | None, fps: float,
     # gravity-aligned frame, so "up" is up whatever the file's axes are.
     P = to_reference_frame(joints, R_ref)
     roll, pitch, yaw = zyx_euler(np.einsum("ij,njk->nik", R_ref.T, R_t))
+    # The trunk's heading is CONTINUOUS even where the per-frame Euler
+    # decomposition wraps at +-pi, so unwrap it over time BEFORE taking it
+    # relative to the motion's start. Wrapping first (the old way) put a
+    # 2*pi jump in the middle of every pirouette, and the smoothing then
+    # smeared that jump into a 75 rad/s ramp -- five frames of a trunk spin
+    # no duck can track.
+    yaw = np.unwrap(yaw)
     yaw0 = float(yaw[0])
     roll = roll + ik.trunk_rpy_home[0]
     pitch = pitch + ik.trunk_rpy_home[1]
-    yaw = np.mod(yaw - yaw0 + math.pi, 2 * math.pi) - math.pi      # wrapped
+    yaw = yaw - yaw0                       # continuous, relative to the start
+
+    # Clamp the trunk to what the duck can actually hold (planted feet).
+    excursion = {
+        "roll": float(np.abs(roll).max()),
+        "pitch": float(np.abs(pitch).max()),
+        "yaw": float(np.abs(yaw).max()),
+    }
+    roll = np.clip(roll, -MAX_TRUNK_ROLL, MAX_TRUNK_ROLL)
+    pitch = np.clip(pitch, -MAX_TRUNK_PITCH, MAX_TRUNK_PITCH)
+    yaw = np.clip(yaw, -MAX_TRUNK_YAW, MAX_TRUNK_YAW)
+    clipped = {k: bool(excursion[k] > lim + 1e-9) for k, lim in (
+        ("roll", MAX_TRUNK_ROLL), ("pitch", MAX_TRUNK_PITCH), ("yaw", MAX_TRUNK_YAW))}
 
     # --- trunk height ------------------------------------------------------
     feet = [idx[k] for k in ("l_foot", "r_foot") if k in idx]
@@ -557,6 +650,15 @@ def retarget(joints: np.ndarray, names: list[str] | None, fps: float,
     R_target = ik.R_rel_home[None] @ R_delta          # what the duck's head must be
     q_head, residuals = ik.solve_series(R_target)
     head_offsets = q_head - ik.q_home                 # channel = offset from HOME
+    # The IK stops at the joint's hard limit, but a reference that sits ON
+    # the limit is one the policy can never quite earn, and the expressive
+    # env's own reference test wants a margin inside it. So the head
+    # channels stop short of the limit: the offset is bounded by the limit
+    # minus the margin, measured from HOME.
+    margin = 0.05
+    lo_off = ik.lo - ik.q_home + margin
+    hi_off = ik.hi - ik.q_home - margin
+    head_offsets = np.clip(head_offsets, lo_off[None, :], hi_off[None, :])
 
     vals = np.concatenate([
         np.stack([roll, pitch, yaw, dz], axis=1),
@@ -587,12 +689,19 @@ def retarget(joints: np.ndarray, names: list[str] | None, fps: float,
 
     # --- resample, smooth, normalise --------------------------------------
     t, vals = resample(vals, t_in, 50.0)
-    first = vals[0].copy()
     vals = smooth(vals, 50.0, smooth_s)
-    # The moving average biases the first sample (the window is padded with
-    # the edge value), and the reference has to read exactly 0 at phi = 0 --
-    # that is the standing pose the episode starts from.
-    vals[0] = first
+    # Rate limit: the last gate before the reference becomes a target. It
+    # runs BEFORE the blend, so the blend (which eases the motion in and out
+    # and holds it still at both ends) is the last thing to touch the
+    # signal -- a causal limiter applied last would lag the tail and the
+    # reference would not be back at the stand before the hand-back.
+    lim = np.full(len(REF_CHANNELS), float(max_rate))
+    lim[REF_CHANNELS.index("dz")] = max_rate_dz
+    vals = rate_limit(vals, 50.0, lim)
+    # The blend is what puts the reference at exactly zero at phi = 0 and
+    # back at zero before the hand-back, with a zero rate at both ends: its
+    # window holds the first and last 5 % at zero and eases the rest in and
+    # out with a raised cosine (zero slope at the ends).
     vals = blend_to_zero(vals, tail_frac)
 
     if steps is not None:
@@ -640,6 +749,10 @@ def retarget(joints: np.ndarray, names: list[str] | None, fps: float,
         },
         "peak": {c: round(float(np.abs(vals[:, i]).max()), 4)
                  for i, c in enumerate(REF_CHANNELS)},
+        "max_rate": {c: round(float(np.abs(np.gradient(vals[:, i], t[1] - t[0])).max()), 3)
+                     for i, c in enumerate(REF_CHANNELS)},
+        "trunk_excursion_rad": {k: round(v, 4) for k, v in excursion.items()},
+        "trunk_clipped": clipped,
         "yaw0": round(float(yaw0), 5),
     }
     if step_info:

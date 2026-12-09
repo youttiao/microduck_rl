@@ -10,15 +10,37 @@ what those bounds mean. These motions were added on top of the shipped ones,
 so they are checked here, against the same rules.
 """
 
+import importlib.util
+import pathlib
+
 import numpy as np
 import pytest
 import torch
 
 import mjlab_microduck.tasks  # noqa: F401  (registry first)
+from mjlab_microduck.robot.microduck_constants import HOME_FRAME
 from mjlab_microduck.tasks.expressive_motions import (
-    CH, HEAD_JOINTS, STEP_COLS, DataMotion, StepMotion, get_motion, reference, reference_rate,
+    CH, HEAD_JOINTS, STEP_COLS, STEP_MOTIONS, DataMotion, StepMotion, get_motion, reference, reference_rate,
 )
 from mjlab_microduck.tasks.microduck_expressive_env_cfg import expressive_joint_limits
+
+
+def _load_retarget_module():
+    """The retargeting toolchain, loaded from scripts/retarget.
+
+    It is deliberately not a package (it has to stay publishable on its own),
+    so the test reaches for the file directly. The envelope constants live
+    there because they are the RETARGETER's business: it is what has to stop
+    asking the duck for turns its hips cannot make.
+    """
+    path = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "retarget" / "retarget_human.py"
+    spec = importlib.util.spec_from_file_location("retarget_human_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_RET = _load_retarget_module()
 
 # The retargeted motions, and whether they carry the step channels.
 RETARGETED = {
@@ -26,6 +48,24 @@ RETARGETED = {
     "DemoWalk": True,         # stepping, from a human walk
     "SomaWalkForward": True,  # stepping, from NVIDIA's SOMA retargeter
 }
+# The CMU mocap clips, retargeted from ASF/AMC. All of them step.
+RETARGETED.update({k: True for k in STEP_MOTIONS if k.startswith("Cmu")})
+
+# The trunk envelope is a rule about what the RETARGETER produces, so it is
+# checked on the motions the current toolchain makes. DemoWalk is older than
+# the toolchain and its reference carries an 86-degree constant lean -- the
+# old gravity frame took the motion's AVERAGE up as the vertical, and this
+# clip leans the whole way through. It is not published and not trained; it
+# needs its source re-retargeted, not a looser test.
+ENVELOPE_EXEMPT = {"DemoWalk"}
+
+
+def _home(jn):
+    import re
+    for pat, v in HOME_FRAME.joint_pos.items():
+        if re.fullmatch(pat, jn):
+            return v
+    raise KeyError(jn)
 
 
 def _phi(mo, n=None):
@@ -64,9 +104,31 @@ def test_head_joints_stay_inside_their_limits(name):
     r = reference(mo, _phi(mo)).numpy()
     lim = expressive_joint_limits(getattr(mo, "hip_roll_range", None))
     for jn in HEAD_JOINTS:
-        q = r[:, CH[jn]]
-        assert q.min() >= lim[jn][0] + 0.05, (name, jn, q.min(), lim[jn][0])
-        assert q.max() <= lim[jn][1] - 0.05, (name, jn, q.max(), lim[jn][1])
+        # The channel is an OFFSET from the duck's HOME pose, so the joint
+        # angle it asks for is HOME + offset. Comparing the offset with the
+        # joint's limit would flag a perfectly reachable head.
+        q = _home(jn) + r[:, CH[jn]]
+        # The retargeter clamps the head to the joint limit minus the margin,
+        # so the reference lands EXACTLY on the bound; the tolerance is float
+        # noise on that comparison, not slack in the contract.
+        eps = 1e-6
+        assert q.min() >= lim[jn][0] + 0.05 - eps, (name, jn, q.min(), lim[jn][0])
+        assert q.max() <= lim[jn][1] - 0.05 + eps, (name, jn, q.max(), lim[jn][1])
+
+
+@pytest.mark.parametrize("name", [k for k in RETARGETED if k not in ENVELOPE_EXEMPT])
+def test_trunk_stays_inside_the_duck_s_envelope(name):
+    """The trunk's attitude on planted feet comes out of the hips, so it is
+    not free: the yaw bound is the hip yaw joints' own range, and the roll
+    and pitch bounds are the widest the project has ever shipped. A
+    reference past them is a target the policy can never earn."""
+    mo = get_motion(name)
+    r = reference(mo, _phi(mo)).numpy()
+    lim = expressive_joint_limits(getattr(mo, "hip_roll_range", None))
+    yaw_max = min(-lim["left_hip_yaw"][0], lim["right_hip_yaw"][1]) - 0.05
+    assert np.abs(r[:, CH["yaw"]]).max() <= yaw_max + 1e-9, (name, np.abs(r[:, CH["yaw"]]).max())
+    assert np.abs(r[:, CH["roll"]]).max() <= _RET.MAX_TRUNK_ROLL + 1e-9, name
+    assert np.abs(r[:, CH["pitch"]]).max() <= _RET.MAX_TRUNK_PITCH + 1e-9, name
 
 
 @pytest.mark.parametrize("name", list(RETARGETED))
