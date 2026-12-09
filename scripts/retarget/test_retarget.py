@@ -38,7 +38,10 @@ def _find_xml() -> str:
                 return str(cand)
     return str(rel)
 
-from retarget_human import REF_CHANNELS, _frames, retarget  # noqa: E402
+from retarget_human import (  # noqa: E402
+    REF_CHANNELS, _frames, gravity_frame, resolve_joints, retarget,
+    to_reference_frame,
+)
 
 XML = _find_xml()
 
@@ -215,6 +218,28 @@ def main() -> int:
 
     print("\n=== IK residual ===")
     print(f"  {info['head_ik_residual_deg']}")
+
+    print("\n=== the reference frame is a rigid motion ===")
+    # The gravity frame ROTATES the positions into a frame where z is up, so
+    # it must not change the distance between any two joints. It used to
+    # subtract each joint's own first-frame offset as well, which shrank the
+    # skeleton's own geometry -- the ankle-to-toe vector, which reads the
+    # foot's heading, came out as the difference between two frames of it,
+    # and the foot's yaw channel spun on the noise.
+    idx = resolve_joints(names)
+    R_t, _ = _frames(frames, idx, want_ears=True)
+    P = to_reference_frame(frames, gravity_frame(R_t))
+    worst = 0.0
+    for a, b in (("l_foot", "r_foot"), ("l_shoulder", "r_shoulder"),
+                 ("head", "l_foot"), ("l_ear", "r_ear")):
+        ia, ib = idx[a], idx[b]
+        before = np.linalg.norm(frames[:, ia] - frames[:, ib], axis=1)
+        after = np.linalg.norm(P[:, ia] - P[:, ib], axis=1)
+        worst = max(worst, float(np.abs(after - before).max()))
+    rigid = worst < 1e-9
+    ok &= rigid
+    print(f"  {'OK  ' if rigid else 'FAIL'} the joint distances are preserved "
+          f"(worst error {worst * 1000:.6f} mm)")
 
     print("\n=== output shape ===")
     print(f"  t: {t.shape[0]} frames, {t[1]-t[0]:.4f} s step, {t[-1]:.2f} s total")

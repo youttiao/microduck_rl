@@ -83,6 +83,33 @@ def test_every_expressive_task_is_covered():
     assert len(TASKS) >= 50, TASKS
 
 
+def test_the_hd1910_twin_finds_the_same_motion_as_its_xl330_twin():
+    """The HD-1910 is a different ACTUATOR on the same duck, not a different motion.
+
+    So an HD-1910 task id has to resolve to the SAME motion as its XL330 twin --
+    same file, same period, same phase. The task id parser used to drop the
+    `-HD1910` suffix nowhere, so those tasks matched nothing and the publisher
+    could not size their phase at all.
+
+    This is the targeted guard for that: the sweep above only fails if the
+    registry happens to contain an HD-1910 task, and it does not say which
+    task id form broke.
+    """
+    pairs = 0
+    for task_id in TASKS:
+        if not task_id.endswith("-HD1910"):
+            continue
+        pairs += 1
+        xl330_id = task_id[: -len("-HD1910")]
+        hd_motion = phase_recipe.motion_for_task(task_id)
+        xl_motion = phase_recipe.motion_for_task(xl330_id)
+        assert hd_motion is not None, f"{task_id} has no motion"
+        assert xl_motion is not None, f"{xl330_id} has no motion"
+        assert hd_motion is xl_motion, f"{task_id} tracks a different motion than {xl330_id}"
+        assert hd_motion.phase_period == pytest.approx(xl_motion.phase_period)
+    assert pairs > 0, "the registry has no HD-1910 twins, so this guard tests nothing"
+
+
 @pytest.mark.parametrize("task_id", TASKS)
 def test_every_task_has_a_motion_and_a_recipe(task_id):
     """The publisher's first step for a class-C policy is the recipe. It must exist."""

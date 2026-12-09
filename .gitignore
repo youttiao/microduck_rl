@@ -33,6 +33,16 @@ data/
 # distributed). Generate them locally with tools/install_motions.py -- they
 # are useful for training but must never be committed.
 src/mjlab_microduck/tasks/motion_data/*_subject*.csv
+
+# Text-generated motions (HY-Motion) are under Tencent's Hunyuan community
+# licence: not valid in the EU, the UK or South Korea, not for products over
+# 1M MAU, and its outputs may not be used to train other AI models.
+# Retargeting does not clear that, so they are local-only like LAFAN1's.
+# Name them with the Hy prefix (HyWalk, HyWave, ...) so this rule catches them
+# -- both cases, because the installed file name is the slug (hywave.csv) and
+# git's ignore matching is case-sensitive off macOS.
+src/mjlab_microduck/tasks/motion_data/Hy*.csv
+src/mjlab_microduck/tasks/motion_data/hy*.csv
 *.pt
 
 claude_experiments/

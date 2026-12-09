@@ -293,8 +293,17 @@ def to_reference_frame(joints: np.ndarray, R_ref: np.ndarray) -> np.ndarray:
     is y-up. Once the frame is built from the body's own up direction, z in
     THIS frame is vertical and x, y are horizontal -- which is what the
     duck's env measures, and what the height and travel channels need.
+
+    The start of the motion is moved to the origin by ONE offset for the
+    whole body, not one per joint. A per-joint offset subtracts the first
+    frame's joint-TO-JOINT offsets as well, and those are the skeleton's own
+    geometry: the 16 cm ankle-to-toe vector -- which is how the foot's
+    heading is read -- would shrink to the difference between two frames of
+    it, which is noise, and the foot's yaw channel would spin on it.
+    Everything this frame is read for is a DIFFERENCE (a height, a
+    displacement, a contact), so one uniform offset leaves those untouched.
     """
-    return (joints - joints[0]) @ R_ref
+    return (joints - joints[0].mean(axis=0)) @ R_ref
 
 
 def gravity_frame(R_t: np.ndarray) -> np.ndarray:
@@ -957,6 +966,15 @@ def retarget_full_body(joints: np.ndarray, names: list[str] | None, fps: float,
         time_scale = 1.0 / math.sqrt(length_scale)
 
     # --- foot yaw (stored by the env but not read by any reward) ------------
+    # NOT clamped, unlike the trunk's yaw. The trunk's yaw is a reward
+    # TARGET, so a reference past the duck's hip envelope is a target the
+    # policy can never earn and the reward hands back no gradient; the
+    # clipping there is reported for that reason. The foot's heading is not
+    # a target -- no reward reads it, and the env gives it to the CRITIC as
+    # a feature, not to the actor. Clamping it would misdescribe the human
+    # (the foot really did turn that far) and hide the fact, so the
+    # excursion is REPORTED instead: `duck_max_foot_yaw_deg` in the step
+    # info, against the same hip envelope as the trunk's yaw.
     def foot_yaw(foot):
         if "l_toe" in idx and "r_toe" in idx:
             toe = joints[:, idx["l_toe" if foot is lf else "r_toe"]]
@@ -1010,6 +1028,14 @@ def retarget_full_body(joints: np.ndarray, names: list[str] | None, fps: float,
         "duck_total_foot_travel_m": round(max_travel * length_scale, 4),
         "duck_max_clearance_mm": round(float(max(lf_clear.max(), rf_clear.max()) * 1000), 2),
         "duck_root_travel_mm": round(float(np.abs(root_disp * length_scale).max() * 1000), 1),
+        # How far the foot's heading turned, against the duck's hip envelope
+        # (the same MAX_TRUNK_YAW the trunk's yaw is clipped to). Nothing
+        # reads this channel, so it is reported rather than clipped -- but a
+        # value past the envelope is a heading the duck could not hold, and
+        # it would matter if the channel were ever wired to a reward.
+        "duck_max_foot_yaw_deg": round(float(np.degrees(
+            max(np.abs(lf_yaw).max(), np.abs(rf_yaw).max()))), 1),
+        "duck_hip_yaw_envelope_deg": round(float(np.degrees(MAX_TRUNK_YAW)), 1),
         # How far the subject travelled through the lab -- the travel the
         # reference deliberately does NOT carry. Kept for the record: it is
         # what used to make these references unreachable.

@@ -53,6 +53,9 @@ Never launch a long run without one.
   redistributed from LuwuDynamics; provenance + license in that directory's README).
 - `src/mjlab_microduck/tasks/microduck_hd1910_env_cfg.py` — the HD-1910 velocity task: the
   XL330 velocity recipe with the actuator swapped, nothing else.
+- `docs/servo_variants.md` — **the one-page reference for the two servos** (XL330 vs
+  HD-1910): what differs, where the code lives, the `-HD1910` task-id convention, the
+  known gaps. Read it before touching anything that has to work on both ducks.
 - `src/mjlab_microduck/export.py` — the ONNX export (normalizer baked in); `scripts/export.py` wraps it.
 - `src/mjlab_microduck/publish/` — `uv run publish`: schema-2 manifest builder + ONNX shape/smoke
   gate + Hub upload; `training.py` = `uv run share-training` (training bundles).

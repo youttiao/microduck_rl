@@ -171,7 +171,14 @@ def recipe_for_duration(name: str, duration_s: float, settle_from: float | None 
 
 def motion_for_task(task_id: str):
     """The motion a task tracks, or None. Reads the registry, so it needs the full install."""
-    match = re.fullmatch(r"Mjlab-Expressive-(.+?)(-Feet)?-MicroDuck", task_id)
+    # The task id is <Name>[-Feet]-MicroDuck[-HD1910]: "-Feet" is the stepping
+    # twin and "-HD1910" the twin on the other servo. BOTH name the SAME motion
+    # -- the HD-1910 is a different actuator, not a different motion -- so the
+    # servo suffix is dropped here and the motion is looked up by name.
+    # It used to be dropped nowhere, and an HD-1910 task id matched nothing:
+    # the recipe is what sizes the phase the publisher writes into the
+    # manifest, so those tasks could not be published at all.
+    match = re.fullmatch(r"Mjlab-Expressive-(.+?)(-Feet)?-MicroDuck(-HD1910)?", task_id)
     if not match:
         return None
     name = match.group(1)
